@@ -1,0 +1,75 @@
+services:
+  - type: web
+    name: factoryops-guardian
+    runtime: node
+    plan: starter
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_ENV
+        value: production
+      # Required runtime secrets — enter values in the Render dashboard
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      # FactoryOps SSO Authentication Bridge (recommended for main app integration)
+      - key: FACTORYOPS_BRIDGE_JWT_SECRET
+        sync: false
+      - key: FACTORYOPS_BRIDGE_ISSUER
+        value: "factoryops-app"
+      - key: FACTORYOPS_BRIDGE_AUDIENCE
+        value: "factoryops-guardian"
+      - key: GUARDIAN_REQUIRE_AUTH
+        value: "true"
+      # Recommended server-side role passcodes (standalone/fallback auth across redeploys)
+      - key: GUARDIAN_APPROVAL_PASSCODE
+        sync: false
+      - key: GUARDIAN_TECHNICIAN_PASSCODE
+        sync: false
+      # Optional exact-origin allowlist (comma-separated, e.g. https://factoryops.example.com)
+      - key: ALLOWED_ORIGINS
+        sync: false
+      # Optional FactoryOps overrides & external integrations
+      - key: FACTORYOPS_SCHEMA_MAP
+        sync: false
+      - key: RAG_API_URL
+        sync: false
+      - key: RAG_QUERY_PATH
+        value: "/chat"
+      - key: RAG_INTERNAL_JWT_SECRET
+        sync: false
+      - key: RAG_JWT_ISSUER
+        value: "factoryops-express"
+      - key: RAG_JWT_AUDIENCE
+        value: "factoryops-rag"
+      - key: RAG_JWT_TTL_SECONDS
+        value: "300"
+      - key: ML_API_URL
+        sync: false
+      - key: ML_API_KEY
+        sync: false
+      # Optional periodic database polling scheduler (safe defaults: paused)
+      - key: MONITORING_ENABLED
+        value: "false"
+      - key: MONITORING_INTERVAL_MINUTES
+        value: "15"
+      - key: SCHEDULER_INTERVAL_MINUTES
+        value: "30"
+      # Set to "true" after attaching the persistent disk below
+      - key: RENDER_DISK_MOUNTED
+        value: "false"
+    # Mount a persistent disk if you want Guardian workflow state (data/guardian-state.json)
+    # to survive Render redeploys and container restarts, OR apply supabase/migrations/001_guardian_state.sql.
+    # disk:
+    #   name: guardian-state
+    #   mountPath: /opt/render/project/src/data
+    #   sizeGB: 1
