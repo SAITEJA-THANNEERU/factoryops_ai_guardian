@@ -474,10 +474,27 @@ export async function loadGuardianStateFromSupabase(): Promise<HydratedGuardianS
   }
 }
 
-function runWrite(table: string, op: PromiseLike<{ error: { code?: string; message: string } | null }>): void {
-  if (!repoStatus.supabaseTablesReady) return;
-  Promise.resolve(op)
-    .then(({ error }) => {
+type SupabaseWriteResult = { error: { code?: string; message: string } | null };
+
+let writeQueue: Promise<void> = Promise.resolve();
+
+/**
+ * Runs a Supabase write operation strictly sequentially (FIFO).
+ * Prevents foreign-key race conditions where a child upsert (e.g. `guardian_recommendations`)
+ * arrives at PostgREST before its parent upsert (`guardian_investigations` / `guardian_conversations`) commits.
+ */
+export function enqueueSupabaseWrite(
+  table: string,
+  opFactory: () => PromiseLike<SupabaseWriteResult>,
+  options?: { force?: boolean }
+): Promise<boolean> {
+  if (!options?.force && !repoStatus.supabaseTablesReady) {
+    return Promise.resolve(false);
+  }
+  const task = writeQueue.then(async () => {
+    if (!options?.force && !repoStatus.supabaseTablesReady) return false;
+    try {
+      const { error } = await opFactory();
       if (error) {
         if (isMissingTableError(error)) {
           repoStatus.supabaseTablesReady = false;
@@ -485,15 +502,34 @@ function runWrite(table: string, op: PromiseLike<{ error: { code?: string; messa
         }
         recordSyncResult(false, `[${table}] ${error.message}`);
         console.error(`[GuardianRepository] Failed syncing '${table}':`, error.message);
-      } else {
-        recordSyncResult(true);
+        return false;
       }
-    })
-    .catch((err: unknown) => {
+      recordSyncResult(true);
+      return true;
+    } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'unknown write error';
       recordSyncResult(false, `[${table}] ${msg}`);
       console.error(`[GuardianRepository] Exception syncing '${table}':`, msg);
-    });
+      return false;
+    }
+  });
+  // Keep queue chain alive even if an individual write fails
+  writeQueue = task.then(
+    () => undefined,
+    () => undefined
+  );
+  return task;
+}
+
+/**
+ * Resolves once all currently queued Supabase writes have settled.
+ */
+export function flushSupabaseWriteQueue(): Promise<void> {
+  return writeQueue;
+}
+
+function runWrite(table: string, opFactory: () => PromiseLike<SupabaseWriteResult>): void {
+  void enqueueSupabaseWrite(table, opFactory);
 }
 
 function mapConversationRow(conv: ConversationSession) {
@@ -669,17 +705,16 @@ function mapCredentialRow(roleKey: 'manager' | 'technician', cred: ClaimedCreden
 export function syncConversationToSupabase(conv: ConversationSession): void {
   const { client } = getServerSupabaseClient();
   if (!client || !repoStatus.supabaseTablesReady) return;
-  runWrite(
-    'guardian_conversations',
-    client.from('guardian_conversations').upsert(mapConversationRow(conv) as never, { onConflict: 'id' })
+  const row = mapConversationRow(conv);
+  runWrite('guardian_conversations', () =>
+    client.from('guardian_conversations').upsert(row as never, { onConflict: 'id' })
   );
 }
 
 export function deleteConversationFromSupabase(conversationId: string): void {
   const { client } = getServerSupabaseClient();
   if (!client || !repoStatus.supabaseTablesReady) return;
-  runWrite(
-    'guardian_conversations',
+  runWrite('guardian_conversations', () =>
     client.from('guardian_conversations').delete().eq('id', conversationId)
   );
 }
@@ -687,81 +722,81 @@ export function deleteConversationFromSupabase(conversationId: string): void {
 export function syncInvestigationToSupabase(record: InvestigationRecord): void {
   const { client } = getServerSupabaseClient();
   if (!client || !repoStatus.supabaseTablesReady) return;
-  runWrite(
-    'guardian_investigations',
-    client.from('guardian_investigations').upsert(mapInvestigationRow(record) as never, { onConflict: 'id' })
+  const row = mapInvestigationRow(record);
+  runWrite('guardian_investigations', () =>
+    client.from('guardian_investigations').upsert(row as never, { onConflict: 'id' })
   );
 }
 
 export function syncRecommendationToSupabase(record: RecommendationRecord): void {
   const { client } = getServerSupabaseClient();
   if (!client || !repoStatus.supabaseTablesReady) return;
-  runWrite(
-    'guardian_recommendations',
-    client.from('guardian_recommendations').upsert(mapRecommendationRow(record) as never, { onConflict: 'id' })
+  const row = mapRecommendationRow(record);
+  runWrite('guardian_recommendations', () =>
+    client.from('guardian_recommendations').upsert(row as never, { onConflict: 'id' })
   );
 }
 
 export function syncApprovalToSupabase(item: ApprovalItem): void {
   const { client } = getServerSupabaseClient();
   if (!client || !repoStatus.supabaseTablesReady) return;
-  runWrite(
-    'guardian_approvals',
-    client.from('guardian_approvals').upsert(mapApprovalRow(item) as never, { onConflict: 'id' })
+  const row = mapApprovalRow(item);
+  runWrite('guardian_approvals', () =>
+    client.from('guardian_approvals').upsert(row as never, { onConflict: 'id' })
   );
 }
 
 export function syncResolutionToSupabase(record: ResolutionRecord): void {
   const { client } = getServerSupabaseClient();
   if (!client || !repoStatus.supabaseTablesReady) return;
-  runWrite(
-    'guardian_resolutions',
-    client.from('guardian_resolutions').upsert(mapResolutionRow(record) as never, { onConflict: 'id' })
+  const row = mapResolutionRow(record);
+  runWrite('guardian_resolutions', () =>
+    client.from('guardian_resolutions').upsert(row as never, { onConflict: 'id' })
   );
 }
 
 export function syncNotificationToSupabase(notif: NotificationRecord): void {
   const { client } = getServerSupabaseClient();
   if (!client || !repoStatus.supabaseTablesReady) return;
-  runWrite(
-    'guardian_notifications',
-    client.from('guardian_notifications').upsert(mapNotificationRow(notif) as never, { onConflict: 'id' })
+  const row = mapNotificationRow(notif);
+  runWrite('guardian_notifications', () =>
+    client.from('guardian_notifications').upsert(row as never, { onConflict: 'id' })
   );
 }
 
 export function syncMonitoringAlertToSupabase(alert: MonitoringAlert): void {
   const { client } = getServerSupabaseClient();
   if (!client || !repoStatus.supabaseTablesReady) return;
-  runWrite(
-    'guardian_monitoring_alerts',
-    client.from('guardian_monitoring_alerts').upsert(mapMonitoringAlertRow(alert) as never, { onConflict: 'id' })
+  const row = mapMonitoringAlertRow(alert);
+  runWrite('guardian_monitoring_alerts', () =>
+    client.from('guardian_monitoring_alerts').upsert(row as never, { onConflict: 'id' })
   );
 }
 
 export function syncScheduledJobToSupabase(job: ScheduledJobRecord): void {
   const { client } = getServerSupabaseClient();
   if (!client || !repoStatus.supabaseTablesReady) return;
-  runWrite(
-    'guardian_scheduled_jobs',
-    client.from('guardian_scheduled_jobs').upsert(mapScheduledJobRow(job) as never, { onConflict: 'id' })
+  const row = mapScheduledJobRow(job);
+  runWrite('guardian_scheduled_jobs', () =>
+    client.from('guardian_scheduled_jobs').upsert(row as never, { onConflict: 'id' })
   );
 }
 
 export function syncActivityToSupabase(entry: ActivityLogEntry): void {
   const { client } = getServerSupabaseClient();
   if (!client || !repoStatus.supabaseTablesReady) return;
-  runWrite(
-    'guardian_activities',
-    client.from('guardian_activities').upsert(mapActivityRow(entry) as never, { onConflict: 'id' })
+  const row = mapActivityRow(entry);
+  runWrite('guardian_activities', () =>
+    client.from('guardian_activities').upsert(row as never, { onConflict: 'id' })
   );
 }
 
 export function syncMonitoringConfigToSupabase(cfg: MonitoringConfig): void {
   const { client } = getServerSupabaseClient();
   if (!client || !repoStatus.supabaseTablesReady) return;
-  runWrite(
-    'guardian_monitoring_config',
-    client.from('guardian_monitoring_config').upsert(mapMonitoringConfigRow(cfg) as never, { onConflict: 'id' })
+  const row = mapMonitoringConfigRow(cfg);
+  runWrite('guardian_monitoring_config', () =>
+    client.from('guardian_monitoring_config').upsert(row as never, { onConflict: 'id' })
   );
 }
 
@@ -771,9 +806,9 @@ export function syncCredentialToSupabase(
 ): void {
   const { client } = getServerSupabaseClient();
   if (!client || !repoStatus.supabaseTablesReady) return;
-  runWrite(
-    'guardian_credentials',
-    client.from('guardian_credentials').upsert(mapCredentialRow(roleKey, cred) as never, { onConflict: 'role_key' })
+  const row = mapCredentialRow(roleKey, cred);
+  runWrite('guardian_credentials', () =>
+    client.from('guardian_credentials').upsert(row as never, { onConflict: 'role_key' })
   );
 }
 

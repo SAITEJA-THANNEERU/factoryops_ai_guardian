@@ -30,6 +30,10 @@ import {
   parseManualSchemaMap,
 } from '../server/integrations/supabase/schemaDiscovery.ts';
 import {
+  enqueueSupabaseWrite,
+  flushSupabaseWriteQueue,
+} from '../server/services/guardianRepository.ts';
+import {
   getPersistenceStatus,
   matchesFactoryScope,
   saveApprovalItem,
@@ -567,4 +571,52 @@ test('production unconditionally enforces auth while development respects GUARDI
     if (prevRequireAuth === undefined) delete process.env.GUARDIAN_REQUIRE_AUTH;
     else process.env.GUARDIAN_REQUIRE_AUTH = prevRequireAuth;
   }
+});
+
+test('enqueueSupabaseWrite executes writes strictly sequentially in FIFO order and recovers from errors', async () => {
+  const events: string[] = [];
+
+  const first = enqueueSupabaseWrite(
+    'guardian_investigations',
+    async () => {
+      events.push('parent:start');
+      await new Promise((r) => setTimeout(r, 35));
+      events.push('parent:end');
+      return { error: null };
+    },
+    { force: true }
+  );
+
+  const failing = enqueueSupabaseWrite(
+    'guardian_activities',
+    async () => {
+      events.push('failing:start');
+      events.push('failing:end');
+      return { error: { code: 'XX000', message: 'simulated transient error' } };
+    },
+    { force: true }
+  );
+
+  const child = enqueueSupabaseWrite(
+    'guardian_recommendations',
+    async () => {
+      events.push('child:start');
+      events.push('child:end');
+      return { error: null };
+    },
+    { force: true }
+  );
+
+  const results = await Promise.all([first, failing, child]);
+  await flushSupabaseWriteQueue();
+
+  assert.deepEqual(results, [true, false, true]);
+  assert.deepEqual(events, [
+    'parent:start',
+    'parent:end',
+    'failing:start',
+    'failing:end',
+    'child:start',
+    'child:end',
+  ]);
 });
