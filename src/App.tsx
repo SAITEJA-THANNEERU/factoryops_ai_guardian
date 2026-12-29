@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Bell,
@@ -34,6 +34,7 @@ import type {
   TechnicianProfile,
 } from './types/guardian';
 import { ApiError, guardianApi } from './services/guardianApi';
+import { createSsoBridgeController, resolveTrustedParentOrigins } from './utils/ssoBridge';
 import { AuthGateView } from './components/AuthGateView';
 import { GuardianDashboard } from './pages/GuardianDashboard';
 import { GuardianChat } from './pages/GuardianChat';
@@ -116,6 +117,8 @@ export default function App() {
 
   // In-memory role Bearer token (never persisted to localStorage/sessionStorage)
   const [authToken, setAuthToken] = useState<string | null>(null);
+  const authTokenRef = useRef<string | null>(null);
+  authTokenRef.current = authToken;
   const [authStatus, setAuthStatus] = useState<ManagerAuthStatus>({
     authenticated: false,
     role: null,
@@ -136,8 +139,7 @@ export default function App() {
 
         // When auth enforcement is active and user has no session yet, do not hit protected endpoints
         if (auth.requireAuth && !auth.authenticated) {
-          const techRes = await guardianApi.getTechnicians(null).catch(() => ({ technicians: [] }));
-          setTechnicians(techRes.technicians);
+          setTechnicians([]);
           setOverview(null);
           setConversations([]);
           setActiveConversation(null);
@@ -220,11 +222,20 @@ export default function App() {
     [authToken, activeConversation?.id]
   );
 
-  async function handleSignOut() {
-    if (authToken) {
-      await guardianApi.logoutManager(authToken).catch(() => undefined);
-    }
+  const clearSessionState = useCallback(() => {
+    authTokenRef.current = null;
     setAuthToken(null);
+    setTechnicians([]);
+    setOverview(null);
+    setConversations([]);
+    setActiveConversation(null);
+    setMessages([]);
+    setInvestigations([]);
+    setRecommendations([]);
+    setApprovals([]);
+    setResolutions([]);
+    setActivities([]);
+    setNotifications([]);
     setAuthStatus((prev) => ({
       ...prev,
       authenticated: false,
@@ -236,55 +247,56 @@ export default function App() {
       factoryScope: null,
       authSource: null,
     }));
+  }, []);
+
+  async function handleSignOut() {
+    const currentToken = authTokenRef.current;
+    if (currentToken) {
+      await guardianApi.logoutManager(currentToken).catch(() => undefined);
+    }
+    clearSessionState();
   }
 
-  // Safe FactoryOps SSO bridge listener (explicit origin allowlist; never trusts arbitrary referrer or client-supplied role claims)
+  // FactoryOps SSO iframe bridge (exact origin + window.parent source validation; never stores bridge JWT)
   useEffect(() => {
-    const trustedOrigins = new Set<string>([window.location.origin]);
-    const configuredParent = (import.meta.env.VITE_TRUSTED_PARENT_ORIGIN as string | undefined) ?? '';
-    for (const raw of configuredParent.split(',')) {
-      const trimmed = raw.trim();
-      if (!trimmed) continue;
-      try {
-        trustedOrigins.add(new URL(trimmed).origin);
-      } catch {
-        // ignore invalid configured origin
-      }
-    }
+    const trustedOrigins = resolveTrustedParentOrigins(
+      import.meta.env.VITE_TRUSTED_PARENT_ORIGIN as string | undefined
+    );
 
-    const onMessage = async (event: MessageEvent) => {
-      if (!trustedOrigins.has(event.origin)) return;
-      const data = event.data as { type?: string; bridgeToken?: string } | null;
-      if (!data || typeof data !== 'object') return;
-
-      if (data.type === 'FACTORYOPS_AUTH_BRIDGE' && typeof data.bridgeToken === 'string') {
-        try {
-          const session = await guardianApi.loginWithBridgeToken(data.bridgeToken);
-          setAuthToken(session.token);
-          setAuthStatus(session);
-        } catch {
-          // Server rejected bridge token — leave session unauthenticated
+    const controller = createSsoBridgeController({
+      trustedOrigins,
+      parentWindow: window.parent,
+      selfWindow: window,
+      loginWithBridgeToken: (token) => guardianApi.loginWithBridgeToken(token),
+      onAuthenticated: (session) => {
+        authTokenRef.current = session.token;
+        setAuthToken(session.token);
+        setAuthStatus(session);
+      },
+      onLogout: async () => {
+        const currentToken = authTokenRef.current;
+        if (currentToken) {
+          await guardianApi.logoutManager(currentToken).catch(() => undefined);
         }
-      } else if (data.type === 'FACTORYOPS_LOGOUT' && authToken) {
-        await guardianApi.logoutManager(authToken).catch(() => undefined);
-        setAuthToken(null);
-        setAuthStatus((prev) => ({
-          ...prev,
-          authenticated: false,
-          role: null,
-          operatorName: null,
-          userId: null,
-          ragRole: null,
-          factoryId: null,
-          factoryScope: null,
-          authSource: null,
-        }));
-      }
+        clearSessionState();
+      },
+      onAuthError: () => {
+        // Invalid or expired bridge token rejected by server — remain unauthenticated
+      },
+    });
+
+    const onMessage = (event: MessageEvent) => {
+      void controller.handleMessage(event);
     };
 
     window.addEventListener('message', onMessage);
-    return () => window.removeEventListener('message', onMessage);
-  }, [authToken]);
+    controller.sendReady();
+
+    return () => {
+      controller.dispose();
+      window.removeEventListener('message', onMessage);
+    };
+  }, [clearSessionState]);
 
   useEffect(() => {
     const onHashChange = () => {
@@ -841,7 +853,6 @@ export default function App() {
         {!loading && authStatus.requireAuth && !authStatus.authenticated ? (
           <AuthGateView
             authStatus={authStatus}
-            technicians={technicians}
             onAuthenticated={(token, status) => {
               setAuthToken(token);
               setAuthStatus(status);

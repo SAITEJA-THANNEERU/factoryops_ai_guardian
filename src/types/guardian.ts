@@ -536,6 +536,8 @@ export interface ManagerAuthStatus {
   authSource?: 'factoryops_bridge' | 'passcode' | 'claimed_passcode' | null;
   bridgeConfigured?: boolean;
   requireAuth?: boolean;
+  isProduction?: boolean;
+  passcodeAuthAllowed?: boolean;
   mode: 'env_passcode' | 'claimed_passcode' | 'needs_setup';
   technicianMode?: 'env_passcode' | 'claimed_passcode' | 'needs_setup';
 }

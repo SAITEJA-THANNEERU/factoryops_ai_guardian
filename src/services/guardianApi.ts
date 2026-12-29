@@ -405,45 +405,41 @@ export const guardianApi = {
 
   claimManagerPasscode(
     passcode: string,
-    operatorName: string,
-    userId?: string | null
+    operatorName: string
   ): Promise<ManagerAuthStatus & { token: string; role: 'manager' }> {
     return apiRequest('/api/guardian/auth/claim', {
       method: 'POST',
-      body: JSON.stringify({ passcode, operatorName, userId: userId ?? null }),
+      body: JSON.stringify({ passcode, operatorName }),
     });
   },
 
   loginManager(
     passcode: string,
-    operatorName: string,
-    userId?: string | null
+    operatorName: string
   ): Promise<ManagerAuthStatus & { token: string; role: 'manager' }> {
     return apiRequest('/api/guardian/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ passcode, operatorName, userId: userId ?? null }),
+      body: JSON.stringify({ passcode, operatorName }),
     });
   },
 
   claimTechnicianPasscode(
     passcode: string,
-    operatorName: string,
-    userId?: string | null
+    operatorName: string
   ): Promise<ManagerAuthStatus & { token: string; role: 'technician' }> {
     return apiRequest('/api/guardian/auth/technician/claim', {
       method: 'POST',
-      body: JSON.stringify({ passcode, operatorName, userId: userId ?? null }),
+      body: JSON.stringify({ passcode, operatorName }),
     });
   },
 
   loginTechnician(
     passcode: string,
-    operatorName: string,
-    userId?: string | null
+    operatorName: string
   ): Promise<ManagerAuthStatus & { token: string; role: 'technician' }> {
     return apiRequest('/api/guardian/auth/technician/login', {
       method: 'POST',
-      body: JSON.stringify({ passcode, operatorName, userId: userId ?? null }),
+      body: JSON.stringify({ passcode, operatorName }),
     });
   },
 

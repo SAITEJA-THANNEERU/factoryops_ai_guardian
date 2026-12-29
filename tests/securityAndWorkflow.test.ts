@@ -1,22 +1,36 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import test from 'node:test';
 import express from 'express';
 import {
+  DENY_ALL_FACTORY_SCOPE,
   claimFirstRunPasscode,
   createBridgeSession,
   createVerifiedPasscodeSession,
   getClientRateKey,
+  getFactoryFilter,
   hasVerifiedGlobalScope,
   requireSessionFactoryAccess,
   revokeSession,
+  revokeSessionsByExternalId,
+  verifyFactoryOpsBridgeJwt,
 } from '../server/core/auth.ts';
 import {
   getAuthEnforcementMode,
   getEnvConfig,
+  getFrameAncestorsCsp,
   isAuthRequired,
   parseBooleanEnv,
 } from '../server/core/config.ts';
+import {
+  DEFAULT_TRUSTED_PARENT_ORIGIN,
+  GUARDIAN_LOGOUT_EVENT,
+  GUARDIAN_READY_EVENT,
+  GUARDIAN_SSO_TOKEN_EVENT,
+  createSsoBridgeController,
+  resolveTrustedParentOrigins,
+} from '../src/utils/ssoBridge.ts';
 import { generateGuardianContent, isGeminiConfigured } from '../server/core/geminiClient.ts';
 import { guardianRouter } from '../server/api/guardianRoutes.ts';
 import {
@@ -34,13 +48,25 @@ import {
   flushSupabaseWriteQueue,
 } from '../server/services/guardianRepository.ts';
 import {
+  queryDomainTable,
+  queryRagDocumentsFromSupabase,
+  querySopsFromSupabase,
+  fetchFactoryTechnicians,
+} from '../server/integrations/supabase/factoryDataService.ts';
+import {
   getPersistenceStatus,
   matchesFactoryScope,
   saveApprovalItem,
+  saveInvestigation,
+  saveMonitoringAlert,
   saveNotification,
   saveResolutionRecord,
   getMonitoringAlerts,
   getApprovalItemById,
+  getResolutionRecords,
+  getInvestigations,
+  getConversationSummaries,
+  createConversation,
 } from '../server/services/guardianStore.ts';
 import { retryNotification } from '../server/services/notificationService.ts';
 import { ForbiddenError, updateApprovalDraft } from '../server/services/workflowService.ts';
@@ -619,4 +645,1066 @@ test('enqueueSupabaseWrite executes writes strictly sequentially in FIFO order a
     'child:start',
     'child:end',
   ]);
+});
+
+function signTestBridgeJwt(
+  payload: Record<string, unknown>,
+  secret: string,
+  alg = 'HS256'
+): string {
+  const header = Buffer.from(JSON.stringify({ alg, typ: 'JWT' })).toString('base64url');
+  const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', secret)
+    .update(`${header}.${body}`)
+    .digest('base64url');
+  return `${header}.${body}.${sig}`;
+}
+
+test('unlinked Manager session receives deny-all access to factory records and mutations', async () => {
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevRequireAuth = process.env.GUARDIAN_REQUIRE_AUTH;
+  process.env.NODE_ENV = 'development';
+  process.env.GUARDIAN_REQUIRE_AUTH = 'true';
+
+  const stamp = Date.now();
+  const fac1InvId = `INV-UNLINK-MGR-${stamp}`;
+  const fac1AprId = `APR-UNLINK-MGR-${stamp}`;
+  const fac1ResId = `RES-UNLINK-MGR-${stamp}`;
+
+  saveInvestigation({
+    id: fac1InvId,
+    query: 'Spindle issue',
+    problemDescription: 'FAC-001 spindle vibration',
+    affectedMachine: 'M001',
+    machineStatus: 'Warning',
+    productionImpact: 'Moderate',
+    maintenanceHistorySummary: 'Overdue PM',
+    incidentHistorySummary: '1 alert',
+    predictiveMaintenanceSummary: 'N/A',
+    priority: 'P2',
+    riskLevel: 'medium',
+    agentsInvolved: ['maintenance'],
+    status: 'open',
+    confirmedFacts: [],
+    modelPredictions: [],
+    aiHypotheses: [],
+    sopReferences: [],
+    recommendedNextSteps: [],
+    executionTrace: [],
+    factoryId: 'FAC-001',
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+  saveApprovalItem({
+    id: fac1AprId,
+    recommendationId: 'REC-1',
+    investigationId: fac1InvId,
+    actionType: 'work_order',
+    title: 'FAC-001 draft',
+    targetMachine: 'M001',
+    priority: 'P2',
+    riskLevel: 'medium',
+    suggestedAssignee: null,
+    summary: 'Inspect spindle',
+    reason: 'Vibration spike',
+    steps: ['Inspect'],
+    targetTable: 'work_orders',
+    proposedFields: { factory_id: 'FAC-001' },
+    status: 'pending',
+    reviewedBy: null,
+    reviewNotes: null,
+    reviewedAt: null,
+    factoryId: 'FAC-001',
+    executionResult: null,
+    createdAt: new Date().toISOString(),
+  });
+  saveResolutionRecord({
+    id: fac1ResId,
+    approvalItemId: fac1AprId,
+    investigationId: fac1InvId,
+    actionType: 'work_order',
+    title: 'FAC-001 WO',
+    targetMachine: 'M001',
+    assignedTechnician: null,
+    factoryId: 'FAC-001',
+    workOrderRef: `WO-${stamp}`,
+    taskStatus: 'approved',
+    workflowStatus: 'assigned',
+    verificationStatus: 'verification_pending',
+    verificationDetails: 'Pending',
+    lastVerifiedAt: null,
+    followUpRecommendation: null,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+
+  const unlinkedMgr = createVerifiedPasscodeSession('manager', 'Unlinked Manager', null, undefined);
+  const { server, baseUrl } = await startTestServer();
+  const authHeaders = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${unlinkedMgr.token}`,
+  };
+
+  try {
+    // Store & Supabase query helpers deny-all
+    assert.equal(matchesFactoryScope('FAC-001', DENY_ALL_FACTORY_SCOPE), false);
+    assert.equal(matchesFactoryScope(null, DENY_ALL_FACTORY_SCOPE), false);
+    assert.equal(getInvestigations(DENY_ALL_FACTORY_SCOPE).length, 0);
+    assert.equal(getResolutionRecords(DENY_ALL_FACTORY_SCOPE).length, 0);
+    assert.equal(getConversationSummaries(DENY_ALL_FACTORY_SCOPE).length, 0);
+    const domainBlocked = await queryDomainTable('machines', { factoryFilter: DENY_ALL_FACTORY_SCOPE });
+    assert.equal(domainBlocked.rows.length, 0);
+    assert.equal(domainBlocked.totalCount, 0);
+    const sopBlocked = await querySopsFromSupabase('spindle', undefined, DENY_ALL_FACTORY_SCOPE);
+    assert.equal(sopBlocked.references.length, 0);
+    const docBlocked = await queryRagDocumentsFromSupabase('spindle', undefined, 4, DENY_ALL_FACTORY_SCOPE);
+    assert.equal(docBlocked.references.length, 0);
+    const techsBlocked = await fetchFactoryTechnicians(DENY_ALL_FACTORY_SCOPE);
+    assert.equal(techsBlocked.length, 0);
+
+    // HTTP list endpoints return empty sets for unlinked Manager
+    const invList = await (await fetch(`${baseUrl}/api/guardian/investigations`, { headers: authHeaders })).json() as { investigations: unknown[] };
+    assert.equal(invList.investigations.length, 0);
+    const aprList = await (await fetch(`${baseUrl}/api/guardian/approvals`, { headers: authHeaders })).json() as { approvals: unknown[] };
+    assert.equal(aprList.approvals.length, 0);
+    const resList = await (await fetch(`${baseUrl}/api/guardian/resolutions`, { headers: authHeaders })).json() as { resolutions: unknown[] };
+    assert.equal(resList.resolutions.length, 0);
+    const techList = await (await fetch(`${baseUrl}/api/guardian/technicians`, { headers: authHeaders })).json() as { technicians: unknown[] };
+    assert.equal(techList.technicians.length, 0);
+
+    // HTTP direct-ID read & mutation endpoints return 403
+    assert.equal(
+      (await fetch(`${baseUrl}/api/guardian/investigations/${fac1InvId}`, { headers: authHeaders })).status,
+      403
+    );
+    assert.equal(
+      (await fetch(`${baseUrl}/api/guardian/approvals/${fac1AprId}/decision`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ decision: 'approve' }),
+      })).status,
+      403
+    );
+    assert.equal(
+      (await fetch(`${baseUrl}/api/guardian/conversations`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ title: 'Should block' }),
+      })).status,
+      403
+    );
+    assert.equal(
+      (await fetch(`${baseUrl}/api/guardian/chat`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ message: 'List machines' }),
+      })).status,
+      403
+    );
+    assert.equal(
+      (await fetch(`${baseUrl}/api/guardian/monitoring/run-now`, {
+        method: 'POST',
+        headers: authHeaders,
+      })).status,
+      403
+    );
+  } finally {
+    revokeSession({ headers: { authorization: `Bearer ${unlinkedMgr.token}` } } as unknown as express.Request);
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    if (prevRequireAuth === undefined) delete process.env.GUARDIAN_REQUIRE_AUTH;
+    else process.env.GUARDIAN_REQUIRE_AUTH = prevRequireAuth;
+  }
+});
+
+test('unlinked Technician session cannot list or modify work orders', async () => {
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevRequireAuth = process.env.GUARDIAN_REQUIRE_AUTH;
+  process.env.NODE_ENV = 'development';
+  process.env.GUARDIAN_REQUIRE_AUTH = 'true';
+
+  const resId = `RES-UNLINK-TECH-${Date.now()}`;
+  saveResolutionRecord({
+    id: resId,
+    approvalItemId: 'APR-TECH',
+    investigationId: 'INV-TECH',
+    actionType: 'work_order',
+    title: 'Scoped work order',
+    targetMachine: 'M002',
+    assignedTechnician: null,
+    assignedTechnicianId: null,
+    factoryId: 'FAC-001',
+    workOrderRef: `WO-TECH-${Date.now()}`,
+    taskStatus: 'approved',
+    workflowStatus: 'assigned',
+    verificationStatus: 'verification_pending',
+    verificationDetails: 'Pending',
+    lastVerifiedAt: null,
+    followUpRecommendation: null,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+
+  const unlinkedTech = createVerifiedPasscodeSession('technician', 'Unlinked Tech', null, undefined);
+  const { server, baseUrl } = await startTestServer();
+  const headers = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${unlinkedTech.token}`,
+  };
+
+  try {
+    const listResp = await fetch(`${baseUrl}/api/guardian/technician/work-orders`, { headers });
+    assert.equal(listResp.status, 200);
+    const listBody = (await listResp.json()) as { workOrders: unknown[] };
+    assert.equal(listBody.workOrders.length, 0);
+
+    const updateResp = await fetch(`${baseUrl}/api/guardian/technician/work-orders/${resId}/update`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ workflowStatus: 'accepted' }),
+    });
+    assert.equal(updateResp.status, 403);
+  } finally {
+    revokeSession({ headers: { authorization: `Bearer ${unlinkedTech.token}` } } as unknown as express.Request);
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    if (prevRequireAuth === undefined) delete process.env.GUARDIAN_REQUIRE_AUTH;
+    else process.env.GUARDIAN_REQUIRE_AUTH = prevRequireAuth;
+  }
+});
+
+test('FAC-001 users cannot read or modify FAC-002 records across endpoints', async () => {
+  const stamp = Date.now();
+  const conv2 = createConversation('FAC-002 Thread', 'M200', { factoryId: 'FAC-002', ownerUserId: 'u-f2' });
+  const inv2Id = `INV-F2-${stamp}`;
+  const apr2Id = `APR-F2-${stamp}`;
+  const res2Id = `RES-F2-${stamp}`;
+  const ntf2Id = `NTF-F2-${stamp}`;
+  const alt2Id = `ALT-F2-${stamp}`;
+
+  saveInvestigation({
+    id: inv2Id,
+    query: 'FAC-002 query',
+    problemDescription: 'FAC-002 fault',
+    affectedMachine: 'M200',
+    machineStatus: 'Critical',
+    productionImpact: 'High',
+    maintenanceHistorySummary: 'None',
+    incidentHistorySummary: 'None',
+    predictiveMaintenanceSummary: 'N/A',
+    priority: 'P1',
+    riskLevel: 'high',
+    agentsInvolved: ['incident'],
+    status: 'open',
+    confirmedFacts: [],
+    modelPredictions: [],
+    aiHypotheses: [],
+    sopReferences: [],
+    recommendedNextSteps: [],
+    executionTrace: [],
+    factoryId: 'FAC-002',
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+  saveApprovalItem({
+    id: apr2Id,
+    recommendationId: 'REC-F2',
+    investigationId: inv2Id,
+    actionType: 'work_order',
+    title: 'FAC-002 secret approval',
+    targetMachine: 'M200',
+    priority: 'P1',
+    riskLevel: 'high',
+    suggestedAssignee: null,
+    summary: 'FAC-002 repair',
+    reason: 'Critical fault',
+    steps: ['Lock out'],
+    targetTable: 'work_orders',
+    proposedFields: { factory_id: 'FAC-002' },
+    status: 'pending',
+    reviewedBy: null,
+    reviewNotes: null,
+    reviewedAt: null,
+    factoryId: 'FAC-002',
+    executionResult: null,
+    createdAt: new Date().toISOString(),
+  });
+  saveResolutionRecord({
+    id: res2Id,
+    approvalItemId: apr2Id,
+    investigationId: inv2Id,
+    actionType: 'work_order',
+    title: 'FAC-002 WO',
+    targetMachine: 'M200',
+    assignedTechnician: null,
+    factoryId: 'FAC-002',
+    workOrderRef: `WO-F2-${stamp}`,
+    taskStatus: 'approved',
+    workflowStatus: 'assigned',
+    verificationStatus: 'verification_pending',
+    verificationDetails: 'Pending',
+    lastVerifiedAt: null,
+    followUpRecommendation: null,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+  saveNotification({
+    id: ntf2Id,
+    recipientUserId: 'u-f2',
+    recipientName: 'FAC-002 Tech',
+    recipientRole: 'technician',
+    factoryId: 'FAC-002',
+    channel: 'in_app',
+    title: 'FAC-002 Alert',
+    message: 'Internal FAC-002 message',
+    priority: 'P1',
+    relatedResolutionId: res2Id,
+    relatedWorkOrderId: null,
+    status: 'delivered',
+    supabaseSynced: false,
+    failureReason: null,
+    isRead: false,
+    readAt: null,
+    createdAt: new Date().toISOString(),
+  });
+  saveMonitoringAlert({
+    id: alt2Id,
+    dedupKey: `dedup-f2-${stamp}`,
+    category: 'machine_health',
+    severity: 'critical',
+    machineId: 'M200',
+    factoryId: 'FAC-002',
+    title: 'FAC-002 Machine Alert',
+    details: 'Confidential FAC-002 details',
+    status: 'active',
+    linkedInvestigationId: inv2Id,
+    linkedApprovalId: apr2Id,
+    detectedAt: new Date().toISOString(),
+    lastSeenAt: new Date().toISOString(),
+    occurrences: 1,
+  });
+
+  const f1Mgr = createBridgeSession('u-f1-mgr', 'FAC-001 Manager', {
+    ragRole: 'MANAGER_SUPERVISOR',
+    factoryId: 'FAC-001',
+    factoryScope: 'SINGLE_FACTORY',
+  });
+  const { server, baseUrl } = await startTestServer();
+  const headers = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${f1Mgr.token}`,
+  };
+
+  try {
+    // List isolation
+    const invs = (await (await fetch(`${baseUrl}/api/guardian/investigations`, { headers })).json()) as { investigations: Array<{ id: string }> };
+    assert.equal(invs.investigations.some((i) => i.id === inv2Id), false);
+    const aprs = (await (await fetch(`${baseUrl}/api/guardian/approvals`, { headers })).json()) as { approvals: Array<{ id: string }> };
+    assert.equal(aprs.approvals.some((a) => a.id === apr2Id), false);
+    const ress = (await (await fetch(`${baseUrl}/api/guardian/resolutions`, { headers })).json()) as { resolutions: Array<{ id: string }> };
+    assert.equal(ress.resolutions.some((r) => r.id === res2Id), false);
+    const ntfs = (await (await fetch(`${baseUrl}/api/guardian/notifications`, { headers })).json()) as { notifications: Array<{ id: string }> };
+    assert.equal(ntfs.notifications.some((n) => n.id === ntf2Id), false);
+    const mon = (await (await fetch(`${baseUrl}/api/guardian/monitoring/status`, { headers })).json()) as { alerts: Array<{ id: string }> };
+    assert.equal(mon.alerts.some((a) => a.id === alt2Id), false);
+
+    // Direct-ID cross-factory read & mutation blocks
+    assert.equal((await fetch(`${baseUrl}/api/guardian/conversations/${conv2.id}`, { headers })).status, 403);
+    assert.equal((await fetch(`${baseUrl}/api/guardian/conversations/${conv2.id}`, { method: 'DELETE', headers })).status, 403);
+    assert.equal((await fetch(`${baseUrl}/api/guardian/investigations/${inv2Id}`, { headers })).status, 403);
+    assert.equal((await fetch(`${baseUrl}/api/guardian/resolutions/${res2Id}/report`, { headers })).status, 403);
+    assert.equal(
+      (await fetch(`${baseUrl}/api/guardian/approvals/${apr2Id}/decision`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ decision: 'approve' }),
+      })).status,
+      403
+    );
+    assert.equal(
+      (await fetch(`${baseUrl}/api/guardian/approvals/${apr2Id}`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ title: 'Cross-factory edit' }),
+      })).status,
+      403
+    );
+    assert.equal(
+      (await fetch(`${baseUrl}/api/guardian/technician/work-orders/${res2Id}/update`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ workflowStatus: 'accepted' }),
+      })).status,
+      403
+    );
+    assert.equal(
+      (await fetch(`${baseUrl}/api/guardian/notifications/${ntf2Id}/read`, { method: 'PATCH', headers })).status,
+      403
+    );
+    assert.equal(
+      (await fetch(`${baseUrl}/api/guardian/monitoring/alerts/${alt2Id}/resolve`, { method: 'POST', headers })).status,
+      403
+    );
+  } finally {
+    revokeSession({ headers: { authorization: `Bearer ${f1Mgr.token}` } } as unknown as express.Request);
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('only verified SUPER_ADMIN bridge session gets GLOBAL scope; unlinked or passcode sessions never do', () => {
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevRequireAuth = process.env.GUARDIAN_REQUIRE_AUTH;
+  process.env.NODE_ENV = 'production';
+  process.env.GUARDIAN_REQUIRE_AUTH = 'false';
+
+  try {
+    assert.equal(getFactoryFilter(null), DENY_ALL_FACTORY_SCOPE);
+    assert.equal(getFactoryFilter(undefined), DENY_ALL_FACTORY_SCOPE);
+
+    const fakeSuperPasscode = {
+      tokenHash: 'h-fake',
+      role: 'manager' as const,
+      operatorName: 'Spoofed',
+      userId: 'u-1',
+      ragRole: 'SUPER_ADMIN' as const,
+      factoryId: null,
+      factoryScope: 'GLOBAL' as const,
+      authSource: 'passcode' as const,
+      externalSessionId: null,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+    };
+    assert.equal(hasVerifiedGlobalScope(fakeSuperPasscode), false);
+    assert.equal(getFactoryFilter(fakeSuperPasscode), DENY_ALL_FACTORY_SCOPE);
+    assert.equal(requireSessionFactoryAccess(fakeSuperPasscode, 'FAC-001'), false);
+
+    const bridgeManagerNoFactory = {
+      ...fakeSuperPasscode,
+      ragRole: 'MANAGER_SUPERVISOR' as const,
+      authSource: 'factoryops_bridge' as const,
+    };
+    assert.equal(hasVerifiedGlobalScope(bridgeManagerNoFactory), false);
+    assert.equal(getFactoryFilter(bridgeManagerNoFactory), DENY_ALL_FACTORY_SCOPE);
+
+    const verifiedSuperBridge = {
+      ...fakeSuperPasscode,
+      authSource: 'factoryops_bridge' as const,
+    };
+    assert.equal(hasVerifiedGlobalScope(verifiedSuperBridge), true);
+    assert.equal(getFactoryFilter(verifiedSuperBridge), null);
+    assert.equal(requireSessionFactoryAccess(verifiedSuperBridge, 'FAC-001'), true);
+    assert.equal(requireSessionFactoryAccess(verifiedSuperBridge, 'FAC-002'), true);
+  } finally {
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    if (prevRequireAuth === undefined) delete process.env.GUARDIAN_REQUIRE_AUTH;
+    else process.env.GUARDIAN_REQUIRE_AUTH = prevRequireAuth;
+  }
+});
+
+test('shared approval and technician passcodes cannot authenticate or claim in production', async () => {
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevMgrPass = process.env.GUARDIAN_APPROVAL_PASSCODE;
+  const prevTechPass = process.env.GUARDIAN_TECHNICIAN_PASSCODE;
+
+  process.env.NODE_ENV = 'production';
+  process.env.GUARDIAN_APPROVAL_PASSCODE = 'ValidMgrPass!123';
+  process.env.GUARDIAN_TECHNICIAN_PASSCODE = 'ValidTechPass!123';
+
+  const { server, baseUrl } = await startTestServer();
+  try {
+    const statusRes = await (await fetch(`${baseUrl}/api/guardian/auth/status`)).json() as {
+      isProduction: boolean;
+      passcodeAuthAllowed: boolean;
+    };
+    assert.equal(statusRes.isProduction, true);
+    assert.equal(statusRes.passcodeAuthAllowed, false);
+
+    const attempts = [
+      { path: '/api/guardian/auth/login', body: { passcode: 'ValidMgrPass!123', operatorName: 'Manager' } },
+      { path: '/api/guardian/auth/claim', body: { passcode: 'NewMgrPass!123', operatorName: 'Manager' } },
+      { path: '/api/guardian/auth/technician/login', body: { passcode: 'ValidTechPass!123', operatorName: 'Tech' } },
+      { path: '/api/guardian/auth/technician/claim', body: { passcode: 'NewTechPass!123', operatorName: 'Tech' } },
+    ];
+    for (const attempt of attempts) {
+      const resp = await fetch(`${baseUrl}${attempt.path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(attempt.body),
+      });
+      assert.equal(resp.status, 403, `${attempt.path} must return 403 in production`);
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    if (prevMgrPass === undefined) delete process.env.GUARDIAN_APPROVAL_PASSCODE;
+    else process.env.GUARDIAN_APPROVAL_PASSCODE = prevMgrPass;
+    if (prevTechPass === undefined) delete process.env.GUARDIAN_TECHNICIAN_PASSCODE;
+    else process.env.GUARDIAN_TECHNICIAN_PASSCODE = prevTechPass;
+  }
+});
+
+test('shared passcode endpoints reject profile impersonation (userId) even in development', async () => {
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevMgrPass = process.env.GUARDIAN_APPROVAL_PASSCODE;
+  const prevTechPass = process.env.GUARDIAN_TECHNICIAN_PASSCODE;
+
+  process.env.NODE_ENV = 'development';
+  process.env.GUARDIAN_APPROVAL_PASSCODE = 'DevMgrPass!123';
+  process.env.GUARDIAN_TECHNICIAN_PASSCODE = 'DevTechPass!123';
+
+  const { server, baseUrl } = await startTestServer();
+  try {
+    const attempts = [
+      { path: '/api/guardian/auth/login', body: { passcode: 'DevMgrPass!123', userId: 'USR-007' } },
+      { path: '/api/guardian/auth/claim', body: { passcode: 'DevMgrPass!123', userId: 'USR-001' } },
+      { path: '/api/guardian/auth/technician/login', body: { passcode: 'DevTechPass!123', userId: 'USR-012' } },
+      { path: '/api/guardian/auth/technician/claim', body: { passcode: 'DevTechPass!123', userId: 'USR-012' } },
+    ];
+    for (const attempt of attempts) {
+      const resp = await fetch(`${baseUrl}${attempt.path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(attempt.body),
+      });
+      assert.equal(resp.status, 403, `${attempt.path} must reject userId profile binding`);
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    if (prevMgrPass === undefined) delete process.env.GUARDIAN_APPROVAL_PASSCODE;
+    else process.env.GUARDIAN_APPROVAL_PASSCODE = prevMgrPass;
+    if (prevTechPass === undefined) delete process.env.GUARDIAN_TECHNICIAN_PASSCODE;
+    else process.env.GUARDIAN_TECHNICIAN_PASSCODE = prevTechPass;
+  }
+});
+
+test('invalid, expired, wrong-audience/issuer, and revoked SSO bridge tokens are rejected', async () => {
+  const secret = 'test-bridge-secret-value-at-least-32-chars';
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  const expired = signTestBridgeJwt(
+    { sub: 'USR-007', iss: 'factoryops-app', aud: 'factoryops-guardian', exp: nowSec - 10 },
+    secret
+  );
+  assert.equal(
+    verifyFactoryOpsBridgeJwt(expired, { secret, issuer: 'factoryops-app', audience: 'factoryops-guardian' }).valid,
+    false
+  );
+
+  const wrongSig = signTestBridgeJwt(
+    { sub: 'USR-007', iss: 'factoryops-app', aud: 'factoryops-guardian', exp: nowSec + 300 },
+    'different-wrong-secret'
+  );
+  assert.equal(
+    verifyFactoryOpsBridgeJwt(wrongSig, { secret, issuer: 'factoryops-app', audience: 'factoryops-guardian' }).valid,
+    false
+  );
+
+  const wrongIss = signTestBridgeJwt(
+    { sub: 'USR-007', iss: 'evil-issuer', aud: 'factoryops-guardian', exp: nowSec + 300 },
+    secret
+  );
+  assert.equal(
+    verifyFactoryOpsBridgeJwt(wrongIss, { secret, issuer: 'factoryops-app', audience: 'factoryops-guardian' }).valid,
+    false
+  );
+
+  const wrongAud = signTestBridgeJwt(
+    { sub: 'USR-007', iss: 'factoryops-app', aud: 'other-service', exp: nowSec + 300 },
+    secret
+  );
+  assert.equal(
+    verifyFactoryOpsBridgeJwt(wrongAud, { secret, issuer: 'factoryops-app', audience: 'factoryops-guardian' }).valid,
+    false
+  );
+
+  const noneAlg = signTestBridgeJwt(
+    { sub: 'USR-007', iss: 'factoryops-app', aud: 'factoryops-guardian', exp: nowSec + 300 },
+    secret,
+    'none'
+  );
+  assert.equal(
+    verifyFactoryOpsBridgeJwt(noneAlg, { secret, issuer: 'factoryops-app', audience: 'factoryops-guardian' }).valid,
+    false
+  );
+
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevSecret = process.env.FACTORYOPS_BRIDGE_JWT_SECRET;
+  process.env.NODE_ENV = 'production';
+  process.env.FACTORYOPS_BRIDGE_JWT_SECRET = secret;
+
+  const { server, baseUrl } = await startTestServer();
+  try {
+    const expiredResp = await fetch(`${baseUrl}/api/guardian/auth/bridge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bridgeToken: expired }),
+    });
+    assert.equal(expiredResp.status, 401);
+
+    const extSession = createBridgeSession(
+      'USR-007',
+      'Revocable Manager',
+      { ragRole: 'MANAGER_SUPERVISOR', factoryId: 'FAC-001', factoryScope: 'SINGLE_FACTORY' },
+      'ext-revoke-sid-99'
+    );
+    assert.equal(
+      (await fetch(`${baseUrl}/api/guardian/approvals`, {
+        headers: { Authorization: `Bearer ${extSession.token}` },
+      })).status,
+      200
+    );
+    assert.equal(revokeSessionsByExternalId('ext-revoke-sid-99'), 1);
+    assert.equal(
+      (await fetch(`${baseUrl}/api/guardian/approvals`, {
+        headers: { Authorization: `Bearer ${extSession.token}` },
+      })).status,
+      401
+    );
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    if (prevSecret === undefined) delete process.env.FACTORYOPS_BRIDGE_JWT_SECRET;
+    else process.env.FACTORYOPS_BRIDGE_JWT_SECRET = prevSecret;
+  }
+});
+
+test('production SSO bridge resolves authoritative role and factory from DB users table and ignores forged JWT claims', async () => {
+  const secret = 'test-bridge-sso-secret-32-characters-long';
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevSecret = process.env.FACTORYOPS_BRIDGE_JWT_SECRET;
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const prevFetch = globalThis.fetch;
+
+  process.env.NODE_ENV = 'production';
+  process.env.FACTORYOPS_BRIDGE_JWT_SECRET = secret;
+  process.env.SUPABASE_URL = 'https://mock-factoryops.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'mock-service-role-key';
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.startsWith('https://mock-factoryops.supabase.co/rest/v1/users')) {
+      return new Response(
+        JSON.stringify([
+          {
+            id: 'USR-MGR-F1',
+            name: 'Live DB Manager',
+            role: 'MANAGER_SUPERVISOR',
+            factory_id: 'FAC-001',
+            factory_name: 'Plant One',
+            status: 'Active',
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url === 'https://mock-factoryops.supabase.co/rest/v1/') {
+      return new Response(
+        JSON.stringify({
+          definitions: {
+            users: {
+              properties: {
+                id: { type: 'string' },
+                name: { type: 'string' },
+                role: { type: 'string' },
+                factory_id: { type: 'string' },
+                factory_name: { type: 'string' },
+                status: { type: 'string' },
+              },
+            },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.startsWith('https://mock-factoryops.supabase.co/rest/v1/')) {
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Content-Range': '0-0/0' },
+      });
+    }
+    return prevFetch(input, init);
+  }) as typeof fetch;
+
+  await discoverFactoryOpsSchema(true);
+  const { server, baseUrl } = await startTestServer();
+  try {
+    const nowSec = Math.floor(Date.now() / 1000);
+    // Attempt privilege escalation inside JWT payload — must be ignored!
+    const forgedJwt = signTestBridgeJwt(
+      {
+        sub: 'USR-MGR-F1',
+        iss: 'factoryops-app',
+        aud: 'factoryops-guardian',
+        exp: nowSec + 300,
+        role: 'SUPER_ADMIN',
+        factory_id: null,
+        factory_scope: 'GLOBAL',
+        sid: 'sso-live-mock-1',
+      },
+      secret
+    );
+
+    const resp = await fetch(`${baseUrl}/api/guardian/auth/bridge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bridgeToken: forgedJwt }),
+    });
+    assert.equal(resp.status, 200);
+    const body = (await resp.json()) as {
+      token: string;
+      userId: string;
+      operatorName: string;
+      role: string;
+      ragRole: string;
+      factoryId: string | null;
+      factoryScope: string;
+      authSource: string;
+    };
+    assert.equal(body.userId, 'USR-MGR-F1');
+    assert.equal(body.operatorName, 'Live DB Manager');
+    assert.equal(body.role, 'manager');
+    assert.equal(body.ragRole, 'MANAGER_SUPERVISOR');
+    assert.equal(body.factoryId, 'FAC-001');
+    assert.equal(body.factoryScope, 'SINGLE_FACTORY');
+    assert.equal(body.authSource, 'factoryops_bridge');
+
+    revokeSession({ headers: { authorization: `Bearer ${body.token}` } } as unknown as express.Request);
+  } finally {
+    globalThis.fetch = prevFetch;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    if (prevSecret === undefined) delete process.env.FACTORYOPS_BRIDGE_JWT_SECRET;
+    else process.env.FACTORYOPS_BRIDGE_JWT_SECRET = prevSecret;
+    if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = prevKey;
+  }
+});
+
+test('approval and technician RBAC ownership rules remain intact', async () => {
+  const stamp = Date.now();
+  const aprId = `APR-RBAC-${stamp}`;
+  const resId = `RES-RBAC-${stamp}`;
+
+  saveApprovalItem({
+    id: aprId,
+    recommendationId: 'REC-RBAC',
+    investigationId: 'INV-RBAC',
+    actionType: 'work_order',
+    title: 'RBAC Draft',
+    targetMachine: 'M001',
+    priority: 'P2',
+    riskLevel: 'medium',
+    suggestedAssignee: null,
+    summary: 'Inspect line',
+    reason: 'Routine check',
+    steps: ['Check belt'],
+    targetTable: 'work_orders',
+    proposedFields: { factory_id: 'FAC-001' },
+    status: 'pending',
+    reviewedBy: null,
+    reviewNotes: null,
+    reviewedAt: null,
+    factoryId: 'FAC-001',
+    executionResult: null,
+    createdAt: new Date().toISOString(),
+  });
+  saveResolutionRecord({
+    id: resId,
+    approvalItemId: aprId,
+    investigationId: 'INV-RBAC',
+    actionType: 'work_order',
+    title: 'Assigned to Tech A',
+    targetMachine: 'M001',
+    assignedTechnician: 'Tech A',
+    assignedTechnicianId: 'USR-TECH-A',
+    factoryId: 'FAC-001',
+    workOrderRef: `WO-RBAC-${stamp}`,
+    taskStatus: 'approved',
+    workflowStatus: 'assigned',
+    verificationStatus: 'verification_pending',
+    verificationDetails: 'Pending',
+    lastVerifiedAt: null,
+    followUpRecommendation: null,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
+
+  const techB = createBridgeSession('USR-TECH-B', 'Tech B', {
+    ragRole: 'TECHNICIAN',
+    factoryId: 'FAC-001',
+    factoryScope: 'SINGLE_FACTORY',
+  });
+  const techA = createBridgeSession('USR-TECH-A', 'Tech A', {
+    ragRole: 'TECHNICIAN',
+    factoryId: 'FAC-001',
+    factoryScope: 'SINGLE_FACTORY',
+  });
+  const mgr = createBridgeSession('USR-MGR-A', 'Manager A', {
+    ragRole: 'MANAGER_SUPERVISOR',
+    factoryId: 'FAC-001',
+    factoryScope: 'SINGLE_FACTORY',
+  });
+
+  const { server, baseUrl } = await startTestServer();
+  try {
+    // Technician cannot approve drafts (403)
+    const techApprove = await fetch(`${baseUrl}/api/guardian/approvals/${aprId}/decision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${techA.token}` },
+      body: JSON.stringify({ decision: 'approve' }),
+    });
+    assert.equal(techApprove.status, 403);
+
+    // Technician B cannot update work order assigned to Technician A (403)
+    const techBUpdate = await fetch(`${baseUrl}/api/guardian/technician/work-orders/${resId}/update`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${techB.token}` },
+      body: JSON.stringify({ workflowStatus: 'accepted' }),
+    });
+    assert.equal(techBUpdate.status, 403);
+
+    // Assigned Technician A can accept their own work order (200)
+    const techAUpdate = await fetch(`${baseUrl}/api/guardian/technician/work-orders/${resId}/update`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${techA.token}` },
+      body: JSON.stringify({ workflowStatus: 'accepted' }),
+    });
+    assert.equal(techAUpdate.status, 200);
+
+    // Same-factory Manager can edit draft (200)
+    const mgrEdit = await fetch(`${baseUrl}/api/guardian/approvals/${aprId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mgr.token}` },
+      body: JSON.stringify({ title: 'Updated RBAC Draft' }),
+    });
+    assert.equal(mgrEdit.status, 200);
+  } finally {
+    revokeSession({ headers: { authorization: `Bearer ${techB.token}` } } as unknown as express.Request);
+    revokeSession({ headers: { authorization: `Bearer ${techA.token}` } } as unknown as express.Request);
+    revokeSession({ headers: { authorization: `Bearer ${mgr.token}` } } as unknown as express.Request);
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('SSO bridge emits GUARDIAN_READY to exact parent origin (never *) and re-emits on reload', () => {
+  const sent: Array<{ message: unknown; targetOrigin: string }> = [];
+  const fakeParent = {
+    postMessage: (message: unknown, targetOrigin: string) => {
+      sent.push({ message, targetOrigin });
+    },
+  };
+  const fakeSelf = { name: 'guardian-iframe' };
+
+  const origins = resolveTrustedParentOrigins('https://factoryops.ai.studio, *, invalid-url');
+  assert.deepEqual(origins, [DEFAULT_TRUSTED_PARENT_ORIGIN]);
+
+  const firstMount = createSsoBridgeController({
+    trustedOrigins: origins,
+    parentWindow: fakeParent,
+    selfWindow: fakeSelf,
+    loginWithBridgeToken: async () => ({ token: 'sess-1' }),
+    onAuthenticated: () => undefined,
+    onLogout: () => undefined,
+  });
+  const firstTargets = firstMount.sendReady();
+  assert.deepEqual(firstTargets, ['https://factoryops.ai.studio']);
+  assert.deepEqual(sent, [
+    { message: { type: GUARDIAN_READY_EVENT }, targetOrigin: 'https://factoryops.ai.studio' },
+  ]);
+  firstMount.dispose();
+
+  // Simulated iframe reload creates a new controller and emits a fresh ready signal
+  const secondMount = createSsoBridgeController({
+    trustedOrigins: origins,
+    parentWindow: fakeParent,
+    selfWindow: fakeSelf,
+    loginWithBridgeToken: async () => ({ token: 'sess-2' }),
+    onAuthenticated: () => undefined,
+    onLogout: () => undefined,
+  });
+  secondMount.sendReady();
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].targetOrigin, 'https://factoryops.ai.studio');
+  secondMount.dispose();
+
+  // Top-level standalone load (parent === self) does not emit postMessage
+  const standalone = createSsoBridgeController({
+    trustedOrigins: origins,
+    parentWindow: fakeSelf as unknown as typeof fakeParent,
+    selfWindow: fakeSelf,
+    loginWithBridgeToken: async () => ({ token: 'sess-3' }),
+    onAuthenticated: () => undefined,
+    onLogout: () => undefined,
+  });
+  assert.deepEqual(standalone.sendReady(), []);
+  assert.equal(sent.length, 2);
+  standalone.dispose();
+});
+
+test('SSO bridge accepts GUARDIAN_SSO_TOKEN, passes data.token to loginWithBridgeToken, ignores legacy event, and blocks duplicates', async () => {
+  const fakeParent = { postMessage: () => undefined };
+  const fakeSelf = { name: 'guardian-iframe' };
+  const receivedTokens: string[] = [];
+  const authenticatedSessions: Array<{ token: string }> = [];
+
+  const controller = createSsoBridgeController({
+    trustedOrigins: ['https://factoryops.ai.studio'],
+    parentWindow: fakeParent,
+    selfWindow: fakeSelf,
+    loginWithBridgeToken: async (token) => {
+      receivedTokens.push(token);
+      return { token: `guardian-session-${receivedTokens.length}` };
+    },
+    onAuthenticated: (session) => {
+      authenticatedSessions.push(session);
+    },
+    onLogout: () => undefined,
+  });
+
+  // Legacy event name/field must be ignored
+  const legacyHandled = await controller.handleMessage({
+    origin: 'https://factoryops.ai.studio',
+    source: fakeParent,
+    data: { type: 'FACTORYOPS_AUTH_BRIDGE', bridgeToken: 'legacy-token-should-not-be-accepted' },
+  });
+  assert.equal(legacyHandled, false);
+  assert.equal(receivedTokens.length, 0);
+
+  // Exact GUARDIAN_SSO_TOKEN using data.token is accepted
+  const jwt = 'header.payload.signature-token-value';
+  const accepted = await controller.handleMessage({
+    origin: 'https://factoryops.ai.studio',
+    source: fakeParent,
+    data: { type: GUARDIAN_SSO_TOKEN_EVENT, token: `  ${jwt}  `, expiresIn: 60 },
+  });
+  assert.equal(accepted, true);
+  assert.deepEqual(receivedTokens, [jwt]);
+  assert.equal(authenticatedSessions.length, 1);
+
+  // Duplicate delivery of identical bridge JWT is suppressed
+  const duplicate = await controller.handleMessage({
+    origin: 'https://factoryops.ai.studio',
+    source: fakeParent,
+    data: { type: GUARDIAN_SSO_TOKEN_EVENT, token: jwt, expiresIn: 60 },
+  });
+  assert.equal(duplicate, false);
+  assert.equal(receivedTokens.length, 1);
+
+  controller.dispose();
+});
+
+test('SSO bridge rejects incorrect origins, incorrect event sources, and empty/non-string tokens', async () => {
+  const fakeParent = { postMessage: () => undefined };
+  const fakeOtherWindow = { postMessage: () => undefined };
+  const fakeSelf = { name: 'guardian-iframe' };
+  let loginCalls = 0;
+  let logoutCalls = 0;
+
+  const controller = createSsoBridgeController({
+    trustedOrigins: ['https://factoryops.ai.studio'],
+    parentWindow: fakeParent,
+    selfWindow: fakeSelf,
+    loginWithBridgeToken: async () => {
+      loginCalls += 1;
+      return { token: 'should-never-happen' };
+    },
+    onAuthenticated: () => undefined,
+    onLogout: () => {
+      logoutCalls += 1;
+    },
+  });
+
+  const rejectedEvents = [
+    { origin: 'https://evil.example', source: fakeParent, data: { type: GUARDIAN_SSO_TOKEN_EVENT, token: 'abc.def.ghi' } },
+    { origin: 'https://factoryops.ai.studio.evil.com', source: fakeParent, data: { type: GUARDIAN_SSO_TOKEN_EVENT, token: 'abc.def.ghi' } },
+    { origin: 'http://factoryops.ai.studio', source: fakeParent, data: { type: GUARDIAN_SSO_TOKEN_EVENT, token: 'abc.def.ghi' } },
+    { origin: 'https://factoryops.ai.studio', source: fakeOtherWindow, data: { type: GUARDIAN_SSO_TOKEN_EVENT, token: 'abc.def.ghi' } },
+    { origin: 'https://factoryops.ai.studio', source: fakeSelf, data: { type: GUARDIAN_SSO_TOKEN_EVENT, token: 'abc.def.ghi' } },
+    { origin: 'https://factoryops.ai.studio', source: null, data: { type: GUARDIAN_SSO_TOKEN_EVENT, token: 'abc.def.ghi' } },
+    { origin: 'https://factoryops.ai.studio', source: fakeParent, data: { type: GUARDIAN_SSO_TOKEN_EVENT, token: '   ' } },
+    { origin: 'https://factoryops.ai.studio', source: fakeParent, data: { type: GUARDIAN_SSO_TOKEN_EVENT, token: 12345 } },
+    { origin: 'https://factoryops.ai.studio', source: fakeParent, data: { type: GUARDIAN_SSO_TOKEN_EVENT, bridgeToken: 'wrong-field-name-value' } },
+    { origin: 'https://evil.example', source: fakeParent, data: { type: GUARDIAN_LOGOUT_EVENT } },
+    { origin: 'https://factoryops.ai.studio', source: fakeOtherWindow, data: { type: GUARDIAN_LOGOUT_EVENT } },
+  ];
+
+  for (const evt of rejectedEvents) {
+    const handled = await controller.handleMessage(evt);
+    assert.equal(handled, false);
+  }
+  assert.equal(loginCalls, 0);
+  assert.equal(logoutCalls, 0);
+
+  controller.dispose();
+});
+
+test('SSO bridge handles GUARDIAN_LOGOUT cleanly and rejects invalid/expired tokens on backend', async () => {
+  const fakeParent = { postMessage: () => undefined };
+  const fakeSelf = { name: 'guardian-iframe' };
+  let activeToken: string | null = 'live-session-token';
+  let logoutCount = 0;
+
+  const controller = createSsoBridgeController({
+    trustedOrigins: ['https://factoryops.ai.studio'],
+    parentWindow: fakeParent,
+    selfWindow: fakeSelf,
+    loginWithBridgeToken: async (token) => {
+      if (token === 'expired-jwt-value') {
+        throw new Error('Bridge JWT has expired.');
+      }
+      return { token: 'new-session-token' };
+    },
+    onAuthenticated: (session) => {
+      activeToken = session.token;
+    },
+    onLogout: () => {
+      logoutCount += 1;
+      activeToken = null;
+    },
+  });
+
+  // Legacy logout event ignored
+  const legacyLogout = await controller.handleMessage({
+    origin: 'https://factoryops.ai.studio',
+    source: fakeParent,
+    data: { type: 'FACTORYOPS_LOGOUT' },
+  });
+  assert.equal(legacyLogout, false);
+  assert.equal(activeToken, 'live-session-token');
+
+  // Expired token rejected safely without mutating active session
+  const expiredAttempt = await controller.handleMessage({
+    origin: 'https://factoryops.ai.studio',
+    source: fakeParent,
+    data: { type: GUARDIAN_SSO_TOKEN_EVENT, token: 'expired-jwt-value', expiresIn: 60 },
+  });
+  assert.equal(expiredAttempt, false);
+  assert.equal(activeToken, 'live-session-token');
+
+  // Exact GUARDIAN_LOGOUT clears session
+  const logoutHandled = await controller.handleMessage({
+    origin: 'https://factoryops.ai.studio',
+    source: fakeParent,
+    data: { type: GUARDIAN_LOGOUT_EVENT },
+  });
+  assert.equal(logoutHandled, true);
+  assert.equal(logoutCount, 1);
+  assert.equal(activeToken, null);
+
+  controller.dispose();
+
+  // Verify strict CSP frame-ancestors header value matches FactoryOps origin only
+  assert.equal(getFrameAncestorsCsp(), 'frame-ancestors https://factoryops.ai.studio');
 });

@@ -16,6 +16,7 @@ import { runMaintenanceAgent } from '../agents/maintenanceAgent.ts';
 import { runIncidentAgent } from '../agents/incidentAgent.ts';
 import { runProductionAgent } from '../agents/productionAgent.ts';
 import { runKnowledgeAgent } from '../agents/knowledgeAgent.ts';
+import { DENY_ALL_FACTORY_SCOPE } from '../core/auth.ts';
 import type { RagIdentityContext } from '../core/ragJwt.ts';
 import {
   buildEvidenceItems,
@@ -296,7 +297,8 @@ Rules:
 
   const lastInv = ctx?.lastInvestigation ?? null;
   const sameFactoryAsContext =
-    !ctx?.factoryFilter || (lastInv?.factoryId ?? null) === ctx.factoryFilter;
+    ctx?.factoryFilter !== DENY_ALL_FACTORY_SCOPE &&
+    (!ctx?.factoryFilter || (lastInv?.factoryId ?? null) === ctx.factoryFilter);
   const canReuse =
     Boolean(parsed.reuseLastInvestigation) &&
     Boolean(lastInv) &&
@@ -571,7 +573,7 @@ async function investigationEngineNode(
     missingData: synthesis.missingData,
     conversationId: ctx?.conversationId ?? null,
     timeWindowDays: state.timeWindowDays,
-    factoryId: ctx?.factoryFilter ?? null,
+    factoryId: ctx?.factoryFilter && ctx.factoryFilter !== DENY_ALL_FACTORY_SCOPE ? ctx.factoryFilter : null,
     ownerUserId: ctx?.ownerUserId ?? null,
     priority: synthesis.priority,
     riskLevel: synthesis.riskLevel,

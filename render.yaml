@@ -35,6 +35,9 @@ services:
         sync: false
       - key: GUARDIAN_TECHNICIAN_PASSCODE
         sync: false
+      # Build-time trusted parent iframe origin for FactoryOps SSO postMessage handshake
+      - key: VITE_TRUSTED_PARENT_ORIGIN
+        value: "https://factoryops.ai.studio"
       # Optional exact-origin allowlist (comma-separated, e.g. https://factoryops.example.com)
       - key: ALLOWED_ORIGINS
         sync: false

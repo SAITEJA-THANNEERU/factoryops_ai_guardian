@@ -16,6 +16,7 @@ import type {
   ScheduledJobRecord,
 } from '../../src/types/guardian.ts';
 import {
+  DENY_ALL_FACTORY_SCOPE,
   bindCredentialStorage,
   bindTechnicianCredentialStorage,
   type ClaimedCredentialRecord,
@@ -323,6 +324,7 @@ export function getPersistenceStatus(): {
 
 /**
  * Strict factory scope matching:
+ * - DENY_ALL_FACTORY_SCOPE always returns false (unlinked non-SUPER_ADMIN sessions).
  * - Unfiltered callers (`!filterFactoryId`, reserved for verified SUPER_ADMIN or internal jobs) see all items.
  * - Single-factory callers NEVER see unscoped (`!itemFactoryId`) or cross-factory records.
  */
@@ -330,6 +332,7 @@ export function matchesFactoryScope(
   itemFactoryId: string | null | undefined,
   filterFactoryId?: string | null
 ): boolean {
+  if (filterFactoryId === DENY_ALL_FACTORY_SCOPE) return false;
   if (!filterFactoryId) return true;
   if (!itemFactoryId) return false;
   return itemFactoryId === filterFactoryId;

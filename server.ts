@@ -1,7 +1,13 @@
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
-import { getAuthEnforcementMode, getEnvConfig, logStartupConfigSummary } from './server/core/config.ts';
+import {
+  getAuthEnforcementMode,
+  getEnvConfig,
+  getFrameAncestorsCsp,
+  isProductionEnv,
+  logStartupConfigSummary,
+} from './server/core/config.ts';
 import { getApprovalAuthMode, getTechnicianAuthMode } from './server/core/auth.ts';
 import { guardianRouter } from './server/api/guardianRoutes.ts';
 import { applyMonitoringTimers, stopMonitoringTimers } from './server/services/monitoringService.ts';
@@ -19,8 +25,12 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
 
-  // Baseline security headers (iframe-safe — intentionally omits X-Frame-Options)
+  // Baseline security headers (explicit CSP frame-ancestors in production; no conflicting X-Frame-Options)
   app.use((_req, res, next) => {
+    res.removeHeader('X-Frame-Options');
+    if (isProductionEnv()) {
+      res.setHeader('Content-Security-Policy', getFrameAncestorsCsp());
+    }
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(self), geolocation=()');

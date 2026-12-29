@@ -1,6 +1,7 @@
 import express from 'express';
 import { z } from 'zod';
 import {
+  DENY_ALL_FACTORY_SCOPE,
   checkManagerPasscodeValid,
   checkTechnicianPasscodeValid,
   claimFirstRunPasscode,
@@ -24,9 +25,8 @@ import {
   revokeSessionsByExternalId,
   verifyFactoryOpsBridgeJwt,
   type AuthenticatedRequest,
-  type ServerRagScope,
 } from '../core/auth.ts';
-import { getEnvConfig } from '../core/config.ts';
+import { getEnvConfig, isPasscodeAuthAllowed, isProductionEnv } from '../core/config.ts';
 import {
   buildRagIdentityFromSession,
   resolveRagScopeFromDbUser,
@@ -252,6 +252,7 @@ const ragProbeSchema = z.object({
 guardianRouter.get('/auth/status', (req, res) => {
   const cfg = getEnvConfig();
   const session = getSessionFromRequest(req);
+  const passcodeAllowed = isPasscodeAuthAllowed();
   res.json({
     authenticated: Boolean(session),
     role: session?.role ?? null,
@@ -263,6 +264,8 @@ guardianRouter.get('/auth/status', (req, res) => {
     authSource: session?.authSource ?? null,
     bridgeConfigured: Boolean(cfg.factoryOpsBridgeJwtSecret),
     requireAuth: cfg.requireAuth,
+    isProduction: isProductionEnv(),
+    passcodeAuthAllowed: passcodeAllowed,
     mode: getApprovalAuthMode(),
     technicianMode: getTechnicianAuthMode(),
   });
@@ -315,6 +318,8 @@ guardianRouter.post('/auth/bridge', async (req, res) => {
     title: 'FactoryOps SSO bridge session started',
     details: `Verified bridge token and resolved role '${session.ragRole}' (${session.factoryScope}) from Supabase users table.`,
     relatedId: null,
+    factoryId: session.factoryId,
+    ownerUserId: session.userId,
     severity: 'info',
   });
 
@@ -330,6 +335,8 @@ guardianRouter.post('/auth/bridge', async (req, res) => {
     authSource: session.authSource,
     bridgeConfigured: Boolean(cfg.factoryOpsBridgeJwtSecret),
     requireAuth: cfg.requireAuth,
+    isProduction: isProductionEnv(),
+    passcodeAuthAllowed: isPasscodeAuthAllowed(),
     mode: getApprovalAuthMode(),
     technicianMode: getTechnicianAuthMode(),
   });
@@ -365,63 +372,34 @@ guardianRouter.post('/auth/bridge/revoke', (req, res) => {
   });
 });
 
-async function resolveServerUserScopeForLogin(
-  requestedUserId: string | null | undefined,
-  guardianRole: 'manager' | 'technician'
-): Promise<
-  | { ok: true; userId: string | null; operatorName: string | null; ragScope?: ServerRagScope }
-  | { ok: false; status: number; error: string }
-> {
-  const cleanId = requestedUserId?.trim() || null;
-  if (!cleanId) {
-    return { ok: true, userId: null, operatorName: null };
+function rejectIfPasscodeAuthDisabled(res: express.Response): boolean {
+  if (!isPasscodeAuthAllowed()) {
+    res.status(403).json({
+      error:
+        'Shared passcode authentication is disabled in production. Sign in through the FactoryOps SSO bridge.',
+    });
+    return true;
   }
-  const dbUser = await fetchFactoryUserForAuth(cleanId);
-  if (!dbUser) {
-    return {
-      ok: false,
-      status: 403,
-      error: 'Selected FactoryOps user profile was not found or is inactive.',
-    };
-  }
-  const derived = resolveRagScopeFromDbUser(dbUser.role, dbUser.factoryId);
-  if (!derived) {
-    return {
-      ok: false,
-      status: 403,
-      error: 'User profile lacks a valid role or required factory_id assignment.',
-    };
-  }
-  if (derived.ragRole === 'SUPER_ADMIN' || derived.factoryScope === 'GLOBAL') {
-    return {
-      ok: false,
-      status: 403,
-      error: 'SUPER_ADMIN global accounts cannot be bound via shared passcode sign-in. Authenticate via FactoryOps SSO bridge.',
-    };
-  }
-  if (guardianRole === 'technician' && derived.ragRole !== 'TECHNICIAN') {
-    return {
-      ok: false,
-      status: 403,
-      error: 'Technician sign-in cannot bind a management or administrative user profile.',
-    };
-  }
-  if (guardianRole === 'manager' && derived.ragRole === 'TECHNICIAN') {
-    return {
-      ok: false,
-      status: 403,
-      error: 'Manager sign-in cannot bind a TECHNICIAN user profile.',
-    };
-  }
-  return {
-    ok: true,
-    userId: dbUser.id,
-    operatorName: dbUser.name,
-    ragScope: derived,
-  };
+  return false;
 }
 
-guardianRouter.post('/auth/claim', async (req, res) => {
+function rejectIfProfileBindingAttempted(
+  requestedUserId: string | null | undefined,
+  res: express.Response
+): boolean {
+  if (typeof requestedUserId === 'string' && requestedUserId.trim().length > 0) {
+    res.status(403).json({
+      error:
+        'Profile selection via shared passcode is disabled. Use FactoryOps SSO bridge to authenticate as an individual user.',
+    });
+    return true;
+  }
+  return false;
+}
+
+guardianRouter.post('/auth/claim', (req, res) => {
+  if (rejectIfPasscodeAuthDisabled(res)) return;
+
   const clientKey = getClientRateKey(req, 'claim');
   const limit = isLoginRateLimited(clientKey);
   if (limit.limited) {
@@ -438,24 +416,23 @@ guardianRouter.post('/auth/claim', async (req, res) => {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid credentials payload' });
     return;
   }
-  const bound = await resolveServerUserScopeForLogin(parsed.data.userId, 'manager');
-  if (!bound.ok) {
+  if (rejectIfProfileBindingAttempted(parsed.data.userId, res)) {
     recordFailedLoginAttempt(clientKey);
-    res.status(bound.status).json({ error: bound.error });
     return;
   }
+
   try {
     const result = claimFirstRunPasscode(
       parsed.data.passcode,
-      parsed.data.operatorName || bound.operatorName || 'Plant Operations Manager',
-      bound.userId,
-      bound.ragScope
+      parsed.data.operatorName || 'Plant Operations Manager',
+      null,
+      undefined
     );
     appendActivity({
       category: 'approval_decision',
       actor: result.operatorName,
       title: 'Initialized manager approval authorization',
-      details: 'First-run manager passcode claimed on server.',
+      details: 'First-run manager passcode claimed on server (development only).',
       relatedId: null,
       severity: 'info',
     });
@@ -468,6 +445,9 @@ guardianRouter.post('/auth/claim', async (req, res) => {
       ragRole: result.ragRole,
       factoryId: result.factoryId,
       factoryScope: result.factoryScope,
+      authSource: result.authSource,
+      isProduction: isProductionEnv(),
+      passcodeAuthAllowed: isPasscodeAuthAllowed(),
       mode: getApprovalAuthMode(),
       technicianMode: getTechnicianAuthMode(),
     });
@@ -478,7 +458,9 @@ guardianRouter.post('/auth/claim', async (req, res) => {
   }
 });
 
-guardianRouter.post('/auth/login', async (req, res) => {
+guardianRouter.post('/auth/login', (req, res) => {
+  if (rejectIfPasscodeAuthDisabled(res)) return;
+
   const clientKey = getClientRateKey(req, 'manager-login');
   const limit = isLoginRateLimited(clientKey);
   if (limit.limited) {
@@ -494,7 +476,10 @@ guardianRouter.post('/auth/login', async (req, res) => {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid login payload' });
     return;
   }
-  // Check passcode ONCE before querying Supabase user profile to avoid user enumeration
+  if (rejectIfProfileBindingAttempted(parsed.data.userId, res)) {
+    recordFailedLoginAttempt(clientKey);
+    return;
+  }
   if (!checkManagerPasscodeValid(parsed.data.passcode)) {
     recordFailedLoginAttempt(clientKey);
     appendActivity({
@@ -509,25 +494,11 @@ guardianRouter.post('/auth/login', async (req, res) => {
     return;
   }
 
-  let boundUserId: string | null = null;
-  let boundName: string | null = null;
-  let boundScope: ServerRagScope | undefined;
-  if (parsed.data.userId?.trim()) {
-    const bound = await resolveServerUserScopeForLogin(parsed.data.userId, 'manager');
-    if (!bound.ok) {
-      res.status(bound.status).json({ error: bound.error });
-      return;
-    }
-    boundUserId = bound.userId;
-    boundName = bound.operatorName;
-    boundScope = bound.ragScope;
-  }
-
   const verified = createVerifiedPasscodeSession(
     'manager',
-    parsed.data.operatorName || boundName || 'Operations Manager',
-    boundUserId,
-    boundScope
+    parsed.data.operatorName || 'Operations Manager',
+    null,
+    undefined
   );
   const cfg = getEnvConfig();
 
@@ -536,7 +507,7 @@ guardianRouter.post('/auth/login', async (req, res) => {
     category: 'approval_decision',
     actor: verified.operatorName,
     title: 'Manager approval session started',
-    details: `Authenticated via ${getApprovalAuthMode() === 'env_passcode' ? 'GUARDIAN_APPROVAL_PASSCODE' : 'claimed server passcode'}.`,
+    details: `Authenticated via ${getApprovalAuthMode() === 'env_passcode' ? 'GUARDIAN_APPROVAL_PASSCODE' : 'claimed server passcode'} (development only).`,
     relatedId: null,
     severity: 'info',
   });
@@ -552,12 +523,16 @@ guardianRouter.post('/auth/login', async (req, res) => {
     authSource: verified.authSource,
     bridgeConfigured: Boolean(cfg.factoryOpsBridgeJwtSecret),
     requireAuth: cfg.requireAuth,
+    isProduction: isProductionEnv(),
+    passcodeAuthAllowed: isPasscodeAuthAllowed(),
     mode: getApprovalAuthMode(),
     technicianMode: getTechnicianAuthMode(),
   });
 });
 
-guardianRouter.post('/auth/technician/claim', async (req, res) => {
+guardianRouter.post('/auth/technician/claim', (req, res) => {
+  if (rejectIfPasscodeAuthDisabled(res)) return;
+
   const clientKey = getClientRateKey(req, 'tech-claim');
   const limit = isLoginRateLimited(clientKey);
   if (limit.limited) {
@@ -574,24 +549,23 @@ guardianRouter.post('/auth/technician/claim', async (req, res) => {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid credentials payload' });
     return;
   }
-  const bound = await resolveServerUserScopeForLogin(parsed.data.userId, 'technician');
-  if (!bound.ok) {
+  if (rejectIfProfileBindingAttempted(parsed.data.userId, res)) {
     recordFailedLoginAttempt(clientKey);
-    res.status(bound.status).json({ error: bound.error });
     return;
   }
+
   try {
     const result = claimFirstRunTechnicianPasscode(
       parsed.data.passcode,
-      parsed.data.operatorName || bound.operatorName || 'Maintenance Technician',
-      bound.userId,
-      bound.ragScope
+      parsed.data.operatorName || 'Maintenance Technician',
+      null,
+      undefined
     );
     appendActivity({
       category: 'technician_update',
       actor: result.operatorName,
       title: 'Initialized technician workspace passcode',
-      details: 'First-run technician passcode claimed on server (cannot approve manager actions).',
+      details: 'First-run technician passcode claimed on server (development only).',
       relatedId: null,
       severity: 'info',
     });
@@ -604,6 +578,9 @@ guardianRouter.post('/auth/technician/claim', async (req, res) => {
       ragRole: result.ragRole,
       factoryId: result.factoryId,
       factoryScope: result.factoryScope,
+      authSource: result.authSource,
+      isProduction: isProductionEnv(),
+      passcodeAuthAllowed: isPasscodeAuthAllowed(),
       technicianMode: getTechnicianAuthMode(),
     });
   } catch (err: unknown) {
@@ -613,7 +590,9 @@ guardianRouter.post('/auth/technician/claim', async (req, res) => {
   }
 });
 
-guardianRouter.post('/auth/technician/login', async (req, res) => {
+guardianRouter.post('/auth/technician/login', (req, res) => {
+  if (rejectIfPasscodeAuthDisabled(res)) return;
+
   const clientKey = getClientRateKey(req, 'tech-login');
   const limit = isLoginRateLimited(clientKey);
   if (limit.limited) {
@@ -629,7 +608,10 @@ guardianRouter.post('/auth/technician/login', async (req, res) => {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid login payload' });
     return;
   }
-  // Check passcode ONCE before querying Supabase user profile to avoid user enumeration
+  if (rejectIfProfileBindingAttempted(parsed.data.userId, res)) {
+    recordFailedLoginAttempt(clientKey);
+    return;
+  }
   if (!checkTechnicianPasscodeValid(parsed.data.passcode)) {
     recordFailedLoginAttempt(clientKey);
     appendActivity({
@@ -644,25 +626,11 @@ guardianRouter.post('/auth/technician/login', async (req, res) => {
     return;
   }
 
-  let boundUserId: string | null = null;
-  let boundName: string | null = null;
-  let boundScope: ServerRagScope | undefined;
-  if (parsed.data.userId?.trim()) {
-    const bound = await resolveServerUserScopeForLogin(parsed.data.userId, 'technician');
-    if (!bound.ok) {
-      res.status(bound.status).json({ error: bound.error });
-      return;
-    }
-    boundUserId = bound.userId;
-    boundName = bound.operatorName;
-    boundScope = bound.ragScope;
-  }
-
   const verified = createVerifiedPasscodeSession(
     'technician',
-    parsed.data.operatorName || boundName || 'Maintenance Technician',
-    boundUserId,
-    boundScope
+    parsed.data.operatorName || 'Maintenance Technician',
+    null,
+    undefined
   );
   const cfg = getEnvConfig();
 
@@ -671,7 +639,7 @@ guardianRouter.post('/auth/technician/login', async (req, res) => {
     category: 'technician_update',
     actor: verified.operatorName,
     title: 'Technician session started',
-    details: 'Authenticated for Technician Workspace execution updates (no manager approval rights).',
+    details: 'Authenticated for Technician Workspace execution updates (development only).',
     relatedId: null,
     severity: 'info',
   });
@@ -687,6 +655,8 @@ guardianRouter.post('/auth/technician/login', async (req, res) => {
     authSource: verified.authSource,
     bridgeConfigured: Boolean(cfg.factoryOpsBridgeJwtSecret),
     requireAuth: cfg.requireAuth,
+    isProduction: isProductionEnv(),
+    passcodeAuthAllowed: isPasscodeAuthAllowed(),
     technicianMode: getTechnicianAuthMode(),
   });
 });
@@ -915,8 +885,15 @@ guardianRouter.post('/conversations', requireTechnicianOrManagerAuth, (req: Auth
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid conversation payload' });
     return;
   }
+  const factoryFilter = getFactoryFilter(req.authSession);
+  if (factoryFilter === DENY_ALL_FACTORY_SCOPE) {
+    res.status(403).json({
+      error: 'Forbidden: Verified factory assignment required to create conversations.',
+    });
+    return;
+  }
   const conv = createConversation(parsed.data.title, parsed.data.activeMachine ?? null, {
-    factoryId: getFactoryFilter(req.authSession),
+    factoryId: factoryFilter,
     ownerUserId: req.authSession?.userId ?? null,
   });
   res.status(201).json(conv);
@@ -997,6 +974,12 @@ guardianRouter.post('/chat', requireTechnicianOrManagerAuth, async (req: Authent
   // NEVER read role, factory_id, factory_scope, query_scope, or userId from req.body.
   const session = req.authSession!;
   const factoryFilter = getFactoryFilter(session);
+  if (factoryFilter === DENY_ALL_FACTORY_SCOPE) {
+    res.status(403).json({
+      error: 'Forbidden: Verified factory assignment required to run Guardian investigations.',
+    });
+    return;
+  }
   const ragIdentityResult = buildRagIdentityFromSession(session, 'GENERAL');
 
   let conv = parsed.data.conversationId
@@ -1136,6 +1119,12 @@ guardianRouter.post('/work-order-drafts', requireTechnicianOrManagerAuth, async 
 
   const session = req.authSession!;
   const factoryFilter = getFactoryFilter(session);
+  if (factoryFilter === DENY_ALL_FACTORY_SCOPE) {
+    res.status(403).json({
+      error: 'Forbidden: Verified factory assignment required to create operational drafts.',
+    });
+    return;
+  }
   const schema = await discoverFactoryOpsSchema();
   const factoryCtx = await resolveFactoryContextForMachine(
     parsed.data.targetMachine || null,
@@ -1600,6 +1589,12 @@ guardianRouter.patch(
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid monitoring config' });
       return;
     }
+    if (getFactoryFilter(req.managerSession) === DENY_ALL_FACTORY_SCOPE) {
+      res.status(403).json({
+        error: 'Forbidden: Verified factory assignment or SUPER_ADMIN scope required to update monitoring settings.',
+      });
+      return;
+    }
     try {
       const updated = updateMonitoringConfig({
         ...(parsed.data.enabled !== undefined ? { enabled: parsed.data.enabled } : {}),
@@ -1633,6 +1628,12 @@ guardianRouter.post(
   '/monitoring/run-now',
   requireManagerAuth,
   async (req: AuthenticatedRequest, res) => {
+    if (getFactoryFilter(req.managerSession) === DENY_ALL_FACTORY_SCOPE) {
+      res.status(403).json({
+        error: 'Forbidden: Verified factory assignment or SUPER_ADMIN scope required to trigger monitoring sweeps.',
+      });
+      return;
+    }
     try {
       const actor = req.managerSession?.operatorName || 'Operations Manager';
       const [monitoring, scheduledJobs] = await Promise.all([

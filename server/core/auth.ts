@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
-import { getEnvConfig } from './config.ts';
+import { getEnvConfig, isAuthRequired } from './config.ts';
 import {
   clearRagTokenCacheForUser,
   type RagFactoryScope,
@@ -502,6 +502,13 @@ export interface AuthenticatedRequest extends Request {
   authSession?: SessionRecord;
 }
 
+/**
+ * Sentinel returned by getFactoryFilter() when a caller must receive deny-all access
+ * (e.g. a non-SUPER_ADMIN session without a verified factoryId, or no session when auth is required).
+ * Never equals any real factory_id and short-circuits both in-memory and Supabase queries.
+ */
+export const DENY_ALL_FACTORY_SCOPE = '__DENY_ALL_FACTORY_SCOPE__';
+
 export function hasVerifiedGlobalScope(session: SessionRecord | null | undefined): boolean {
   if (!session) return false;
   return (
@@ -512,11 +519,14 @@ export function hasVerifiedGlobalScope(session: SessionRecord | null | undefined
 }
 
 export function getFactoryFilter(session: SessionRecord | null | undefined): string | null {
-  if (!session) return null;
+  if (!session) {
+    return isAuthRequired() ? DENY_ALL_FACTORY_SCOPE : null;
+  }
   if (hasVerifiedGlobalScope(session)) {
     return null;
   }
-  return session.factoryId ?? null;
+  const cleanFactoryId = typeof session.factoryId === 'string' ? session.factoryId.trim() : '';
+  return cleanFactoryId || DENY_ALL_FACTORY_SCOPE;
 }
 
 export function requireSessionFactoryAccess(
@@ -525,12 +535,13 @@ export function requireSessionFactoryAccess(
 ): boolean {
   if (!session) return false;
   if (hasVerifiedGlobalScope(session)) return true;
-  if (!session.factoryId) {
-    // Passcode-only unlinked manager without an assigned factory cannot bypass scoping on factory-owned resources
-    return !resourceFactoryId;
+  const sessionFactory = typeof session.factoryId === 'string' ? session.factoryId.trim() : '';
+  if (!sessionFactory) {
+    // Non-SUPER_ADMIN sessions without a verified factoryId have deny-all access
+    return false;
   }
   if (!resourceFactoryId) return false;
-  return session.factoryId === resourceFactoryId;
+  return sessionFactory === resourceFactoryId;
 }
 
 export function canApproveOperations(session: SessionRecord | null | undefined): boolean {

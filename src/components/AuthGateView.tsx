@@ -1,50 +1,27 @@
-import { useMemo, useState } from 'react';
-import { Lock, Shield, UserCheck, Wrench } from 'lucide-react';
-import type { ManagerAuthStatus, TechnicianProfile } from '../types/guardian';
+import { useState } from 'react';
+import { Lock, Shield, ShieldCheck, UserCheck, Wrench } from 'lucide-react';
+import type { ManagerAuthStatus } from '../types/guardian';
 import { guardianApi } from '../services/guardianApi';
 
 interface AuthGateViewProps {
   authStatus: ManagerAuthStatus;
-  technicians: TechnicianProfile[];
   onAuthenticated: (token: string, status: ManagerAuthStatus) => void;
 }
 
-export function AuthGateView({
-  authStatus,
-  technicians,
-  onAuthenticated,
-}: AuthGateViewProps) {
+export function AuthGateView({ authStatus, onAuthenticated }: AuthGateViewProps) {
   const [roleTab, setRoleTab] = useState<'manager' | 'technician'>('manager');
-  const [selectedUserId, setSelectedUserId] = useState('');
   const [operatorName, setOperatorName] = useState('');
   const [passcode, setPasscode] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const availableProfiles = useMemo(() => {
-    return technicians.filter((profile) => {
-      const normalized = profile.role.trim().toUpperCase();
-      return roleTab === 'technician'
-        ? normalized === 'TECHNICIAN'
-        : normalized !== 'TECHNICIAN';
-    });
-  }, [technicians, roleTab]);
-
+  const passcodeAllowed = authStatus.passcodeAuthAllowed !== false;
   const activeMode = roleTab === 'manager' ? authStatus.mode : authStatus.technicianMode;
   const isFirstRunSetup = activeMode === 'needs_setup';
 
   function handleRoleSwitch(nextRole: 'manager' | 'technician') {
     setRoleTab(nextRole);
-    setSelectedUserId('');
     setError(null);
-  }
-
-  function handleProfileSelect(nextUserId: string) {
-    setSelectedUserId(nextUserId);
-    const match = availableProfiles.find((p) => p.id === nextUserId);
-    if (match) {
-      setOperatorName(match.name);
-    }
   }
 
   async function handleSubmit(e: React.FormEvent) {
@@ -53,16 +30,15 @@ export function AuthGateView({
     setBusy(true);
     try {
       const cleanName = operatorName.trim();
-      const userIdToUse = selectedUserId || null;
 
       const res =
         roleTab === 'manager'
           ? isFirstRunSetup
-            ? await guardianApi.claimManagerPasscode(passcode, cleanName || 'Operations Manager', userIdToUse)
-            : await guardianApi.loginManager(passcode, cleanName || 'Operations Manager', userIdToUse)
+            ? await guardianApi.claimManagerPasscode(passcode, cleanName || 'Operations Manager')
+            : await guardianApi.loginManager(passcode, cleanName || 'Operations Manager')
           : isFirstRunSetup
-            ? await guardianApi.claimTechnicianPasscode(passcode, cleanName || 'Maintenance Technician', userIdToUse)
-            : await guardianApi.loginTechnician(passcode, cleanName || 'Maintenance Technician', userIdToUse);
+            ? await guardianApi.claimTechnicianPasscode(passcode, cleanName || 'Maintenance Technician')
+            : await guardianApi.loginTechnician(passcode, cleanName || 'Maintenance Technician');
 
       setPasscode('');
       onAuthenticated(res.token, {
@@ -76,6 +52,8 @@ export function AuthGateView({
         authSource: res.authSource ?? null,
         bridgeConfigured: res.bridgeConfigured ?? authStatus.bridgeConfigured,
         requireAuth: res.requireAuth ?? authStatus.requireAuth,
+        isProduction: res.isProduction ?? authStatus.isProduction,
+        passcodeAuthAllowed: res.passcodeAuthAllowed ?? authStatus.passcodeAuthAllowed,
         mode: res.mode,
         technicianMode: res.technicianMode,
       });
@@ -84,6 +62,45 @@ export function AuthGateView({
     } finally {
       setBusy(false);
     }
+  }
+
+  if (!passcodeAllowed) {
+    return (
+      <div className="mx-auto flex w-full max-w-md flex-col justify-center py-10 sm:py-16">
+        <div className="rounded-xl border border-[#E5EAE8] bg-white p-6 sm:p-8 shadow-sm space-y-5">
+          <div className="flex items-start gap-3">
+            <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[#EAF5FA] text-[#087EAF] border border-[#BAE6FD]">
+              <ShieldCheck className="h-5 w-5" />
+            </span>
+            <div>
+              <h1 className="text-[18px] font-bold tracking-tight text-[#17212B]">
+                FactoryOps Sign-In Required
+              </h1>
+              <p className="mt-1 text-[13px] text-[#64748B] leading-relaxed">
+                Guardian requires an authenticated FactoryOps SSO session in production. Open
+                FactoryOps Guardian from inside the main FactoryOps application to sign in with
+                your verified account.
+              </p>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-[#E5EAE8] bg-[#FAFCF9] px-4 py-3 text-[12px] text-[#475569] leading-relaxed space-y-1.5">
+            <p className="font-semibold text-[#17212B]">Standalone passcode login is disabled</p>
+            <p>
+              Shared passcodes cannot establish an individual user identity or factory scope in
+              production. Sessions are passed securely from FactoryOps via the verified SSO bridge
+              and kept in memory only.
+            </p>
+            {!authStatus.bridgeConfigured && (
+              <p className="pt-1 font-medium text-[#B45309]">
+                Note: The server SSO bridge secret is not configured yet. Contact your FactoryOps
+                administrator.
+              </p>
+            )}
+          </div>
+        </div>
+      </div>
+    );
   }
 
   return (
@@ -98,7 +115,8 @@ export function AuthGateView({
               Sign in to FactoryOps Guardian
             </h1>
             <p className="mt-1 text-[13px] text-[#64748B] leading-relaxed">
-              Protected mode is active. Authenticate with your role passcode to load live operations data.
+              Development mode passcode sign-in is active. Individual user identity and factory
+              access require the FactoryOps SSO bridge.
             </p>
           </div>
         </div>
@@ -139,37 +157,12 @@ export function AuthGateView({
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4">
-          {availableProfiles.length > 0 && (
-            <div>
-              <label
-                htmlFor="auth-gate-profile"
-                className="mb-1.5 block text-[12px] font-semibold text-[#17212B]"
-              >
-                FactoryOps profile <span className="font-normal text-[#94A3B8]">(optional)</span>
-              </label>
-              <select
-                id="auth-gate-profile"
-                value={selectedUserId}
-                onChange={(e) => handleProfileSelect(e.target.value)}
-                className="w-full rounded-lg border border-[#E5EAE8] bg-[#FAFCF9] px-3 py-2 text-[13px] text-[#17212B] focus:border-[#087EAF] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#087EAF]/15"
-              >
-                <option value="">Continue without linking profile</option>
-                {availableProfiles.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name} · {p.role}
-                    {p.factoryId ? ` (${p.factoryId})` : ''}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-
           <div>
             <label
               htmlFor="auth-gate-name"
               className="mb-1.5 block text-[12px] font-semibold text-[#17212B]"
             >
-              Operator name
+              Operator label
             </label>
             <input
               id="auth-gate-name"
@@ -230,11 +223,13 @@ export function AuthGateView({
         <div className="mt-5 rounded-lg border border-[#E5EAE8] bg-[#FAFCF9] px-3.5 py-2.5 text-[12px] text-[#64748B] leading-relaxed">
           {authStatus.bridgeConfigured ? (
             <span>
-              FactoryOps SSO bridge is active. When opened from the main FactoryOps app, sessions authenticate automatically.
+              FactoryOps SSO bridge is active. Opening Guardian from the main FactoryOps app
+              authenticates your verified profile automatically.
             </span>
           ) : (
             <span>
-              Standalone passcode sign-in is active. Your session token stays in memory only and clears on refresh or sign-out.
+              Development passcode sessions stay in memory only and have no access to factory-scoped
+              operational records.
             </span>
           )}
         </div>

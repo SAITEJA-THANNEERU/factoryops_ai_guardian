@@ -9,6 +9,7 @@ import type {
   VerificationOutcome,
   WorkOrderWorkflowStatus,
 } from '../../src/types/guardian.ts';
+import { DENY_ALL_FACTORY_SCOPE } from '../core/auth.ts';
 import {
   captureMachineTelemetrySnapshot,
   executeApprovedSupabaseInsert,
@@ -110,7 +111,10 @@ export async function updateApprovalDraft(params: {
   if (!item) {
     throw new Error(`Approval item '${params.approvalId}' not found.`);
   }
-  if (params.callerFactoryFilter && item.factoryId !== params.callerFactoryFilter) {
+  if (
+    params.callerFactoryFilter === DENY_ALL_FACTORY_SCOPE ||
+    (params.callerFactoryFilter && item.factoryId !== params.callerFactoryFilter)
+  ) {
     throw new ForbiddenError('Forbidden: Cannot edit an approval draft belonging to another factory.');
   }
   if (item.status !== 'pending' && item.status !== 'revision_requested') {
@@ -185,7 +189,10 @@ export async function processApprovalDecision(params: {
   if (!item) {
     throw new Error(`Approval item '${params.approvalId}' not found.`);
   }
-  if (params.callerFactoryFilter && item.factoryId !== params.callerFactoryFilter) {
+  if (
+    params.callerFactoryFilter === DENY_ALL_FACTORY_SCOPE ||
+    (params.callerFactoryFilter && item.factoryId !== params.callerFactoryFilter)
+  ) {
     throw new ForbiddenError('Forbidden: Cannot decide on an approval item belonging to another factory.');
   }
   if (item.status !== 'pending' && item.status !== 'revision_requested') {
@@ -486,7 +493,10 @@ export async function assignTechnicianToResolution(params: {
   if (!record) {
     throw new Error(`Resolution record '${params.resolutionId}' not found.`);
   }
-  if (params.callerFactoryFilter && record.factoryId !== params.callerFactoryFilter) {
+  if (
+    params.callerFactoryFilter === DENY_ALL_FACTORY_SCOPE ||
+    (params.callerFactoryFilter && record.factoryId !== params.callerFactoryFilter)
+  ) {
     throw new ForbiddenError('Forbidden: Cannot assign technician on a resolution belonging to another factory.');
   }
 
@@ -619,7 +629,10 @@ export async function verifyAndFinalizeResolution(params: {
   if (!record) {
     throw new Error(`Resolution record '${params.resolutionId}' not found.`);
   }
-  if (params.callerFactoryFilter && record.factoryId !== params.callerFactoryFilter) {
+  if (
+    params.callerFactoryFilter === DENY_ALL_FACTORY_SCOPE ||
+    (params.callerFactoryFilter && record.factoryId !== params.callerFactoryFilter)
+  ) {
     throw new ForbiddenError('Forbidden: Cannot verify a resolution belonging to another factory.');
   }
 
@@ -974,7 +987,10 @@ export async function updateTechnicianWorkOrder(params: {
     throw new Error(`Work order resolution '${params.resolutionId}' not found.`);
   }
 
-  if (params.callerFactoryFilter && record.factoryId !== params.callerFactoryFilter) {
+  if (
+    params.callerFactoryFilter === DENY_ALL_FACTORY_SCOPE ||
+    (params.callerFactoryFilter && record.factoryId !== params.callerFactoryFilter)
+  ) {
     throw new ForbiddenError('Forbidden: Cannot update a work order belonging to another factory.');
   }
 
@@ -1101,7 +1117,10 @@ export async function updateResolutionProgress(params: {
   if (!record) {
     throw new Error(`Resolution record '${params.resolutionId}' not found.`);
   }
-  if (params.callerFactoryFilter && record.factoryId !== params.callerFactoryFilter) {
+  if (
+    params.callerFactoryFilter === DENY_ALL_FACTORY_SCOPE ||
+    (params.callerFactoryFilter && record.factoryId !== params.callerFactoryFilter)
+  ) {
     throw new ForbiddenError('Forbidden: Cannot update a resolution belonging to another factory.');
   }
 

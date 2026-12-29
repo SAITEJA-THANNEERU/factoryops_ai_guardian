@@ -22,13 +22,11 @@ export function ApprovalCenterView({
 }: ApprovalCenterViewProps) {
   const [filter, setFilter] = useState<'pending' | 'reviewed' | 'all'>('pending');
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedUserId, setSelectedUserId] = useState('');
   const [operatorName, setOperatorName] = useState('Operations Manager');
   const [passcode, setPasscode] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
-
-  const managerProfiles = technicians.filter((t) => t.role.toUpperCase() !== 'TECHNICIAN');
+  const passcodeAllowed = authStatus.passcodeAuthAllowed !== false;
 
   const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
   const [assigneeOverrides, setAssigneeOverrides] = useState<Record<string, string>>({});
@@ -80,11 +78,10 @@ export function ApprovalCenterView({
     setAuthError(null);
     setAuthBusy(true);
     try {
-      const userIdToUse = selectedUserId || null;
       const res =
         authStatus.mode === 'needs_setup'
-          ? await guardianApi.claimManagerPasscode(passcode, operatorName, userIdToUse)
-          : await guardianApi.loginManager(passcode, operatorName, userIdToUse);
+          ? await guardianApi.claimManagerPasscode(passcode, operatorName)
+          : await guardianApi.loginManager(passcode, operatorName);
       onAuthChange(res.token, {
         ...authStatus,
         authenticated: true,
@@ -296,6 +293,24 @@ export function ApprovalCenterView({
               Sign Out
             </button>
           </div>
+        ) : !passcodeAllowed ? (
+          <div className="flex items-start gap-3">
+            <span className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-[#F59E0B]/15 text-[#B45309] shrink-0">
+              <Lock className="h-5 w-5" />
+            </span>
+            <div>
+              <h2 className="text-[14px] font-semibold text-[#17212B]">
+                {isTechSession
+                  ? 'Technician Session Active — Manager SSO Required (403)'
+                  : 'Verified FactoryOps Manager Session Required'}
+              </h2>
+              <p className="mt-0.5 text-[12px] text-[#78350F]">
+                {isTechSession
+                  ? `Signed in as ${authStatus.operatorName} (Technician). Technicians cannot approve recommendations or create official work orders. Open Guardian from FactoryOps as a Manager or Admin to authorize drafts.`
+                  : 'Shared passcode login is disabled in production. Open Guardian from the main FactoryOps application using a Manager, Admin, or Super Admin account.'}
+              </p>
+            </div>
+          </div>
         ) : (
           <form onSubmit={handleAuthSubmit} className="space-y-4">
             <div className="flex items-start gap-3">
@@ -307,45 +322,23 @@ export function ApprovalCenterView({
                   {isTechSession
                     ? 'Technician Session Active — Manager Authorization Required (403)'
                     : authStatus.mode === 'needs_setup'
-                      ? 'Initialize Manager Approval Authorization'
-                      : 'Manager Sign-In Required for Operational Approvals'}
+                      ? 'Initialize Manager Approval Authorization (Dev Only)'
+                      : 'Manager Sign-In Required for Operational Approvals (Dev Only)'}
                 </h2>
                 <p className="mt-0.5 text-[12px] text-[#78350F]">
                   {isTechSession
-                    ? `Signed in as ${authStatus.operatorName} (Technician). Technicians cannot approve recommendations or create official work orders. Sign in with the Manager passcode below to authorize drafts.`
+                    ? `Signed in as ${authStatus.operatorName} (Technician). Technicians cannot approve recommendations or create official work orders.`
                     : authStatus.mode === 'needs_setup'
-                      ? 'No GUARDIAN_APPROVAL_PASSCODE secret is set yet. Claim a manager passcode once on the server to gate work order and incident approvals.'
-                      : 'Guardian never executes sensitive factory operations autonomously. Authenticate as an authorized manager to approve or reject drafts.'}
+                      ? 'Development only: claim a server passcode to test approval flows. Production requires FactoryOps SSO.'
+                      : 'Development only: individual user identity and factory-scoped access require FactoryOps SSO.'}
                 </p>
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-4 sm:items-end">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 sm:items-end">
               <div>
                 <label className="block text-[12px] font-medium text-[#475569] mb-1">
-                  FactoryOps User Profile
-                </label>
-                <select
-                  value={selectedUserId}
-                  onChange={(e) => {
-                    const id = e.target.value;
-                    setSelectedUserId(id);
-                    const match = managerProfiles.find((t) => t.id === id);
-                    if (match) setOperatorName(match.name);
-                  }}
-                  className="w-full rounded-lg border border-[#E5EAE8] bg-white px-3 py-2 text-[13px] text-[#17212B] focus:border-[#087EAF] focus:outline-none focus:ring-2 focus:ring-[#087EAF]/15"
-                >
-                  <option value="">Unlinked / passcode only</option>
-                  {managerProfiles.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} ({p.role}{p.factoryId ? ` · ${p.factoryId}` : ' · Global'})
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-[12px] font-medium text-[#475569] mb-1">
-                  Reviewer Name
+                  Reviewer Label
                 </label>
                 <input
                   type="text"

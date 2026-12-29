@@ -1,5 +1,5 @@
 import type { FactoryOverviewData } from '../../src/types/guardian.ts';
-import { getEnvConfig } from '../core/config.ts';
+import { getEnvConfig, isPasscodeAuthAllowed } from '../core/config.ts';
 import { getApprovalAuthMode, getTechnicianAuthMode } from '../core/auth.ts';
 import { isGeminiConfigured } from '../core/geminiClient.ts';
 import { discoverFactoryOpsSchema } from '../integrations/supabase/schemaDiscovery.ts';
@@ -303,15 +303,23 @@ export async function buildFactoryOverview(
         : 'RAG_API_URL is not configured yet — external vector retrieval is on standby.'
     );
   }
-  if (getApprovalAuthMode() === 'needs_setup') {
-    pendingConfigNotices.push(
-      'GUARDIAN_APPROVAL_PASSCODE is unset — claim a one-time manager passcode in the Approval Center before executing approvals.'
-    );
-  }
-  if (getTechnicianAuthMode() === 'needs_setup') {
-    pendingConfigNotices.push(
-      'GUARDIAN_TECHNICIAN_PASSCODE is unset — claim a one-time technician passcode in the Technician Workspace before updating work orders.'
-    );
+  if (!isPasscodeAuthAllowed()) {
+    if (!cfg.factoryOpsBridgeJwtSecret) {
+      pendingConfigNotices.push(
+        'FACTORYOPS_BRIDGE_JWT_SECRET is unset — configure the FactoryOps SSO bridge to authenticate production users.'
+      );
+    }
+  } else {
+    if (getApprovalAuthMode() === 'needs_setup') {
+      pendingConfigNotices.push(
+        'GUARDIAN_APPROVAL_PASSCODE is unset — claim a one-time manager passcode in the Approval Center before executing approvals (development only).'
+      );
+    }
+    if (getTechnicianAuthMode() === 'needs_setup') {
+      pendingConfigNotices.push(
+        'GUARDIAN_TECHNICIAN_PASSCODE is unset — claim a one-time technician passcode in the Technician Workspace before updating work orders (development only).'
+      );
+    }
   }
   if (!cfg.monitoringEnabled) {
     pendingConfigNotices.push(

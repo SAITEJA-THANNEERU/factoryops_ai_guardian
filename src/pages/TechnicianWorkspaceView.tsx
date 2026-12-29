@@ -51,7 +51,6 @@ export function TechnicianWorkspaceView({
   onRefresh,
 }: TechnicianWorkspaceViewProps) {
   const [filter, setFilter] = useState<'all' | 'assigned' | 'in_progress' | 'awaiting' | 'verified' | 'reopened'>('all');
-  const [selectedTechId, setSelectedTechId] = useState('');
   const [techName, setTechName] = useState('Maintenance Technician');
   const [passcode, setPasscode] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
@@ -65,6 +64,7 @@ export function TechnicianWorkspaceView({
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
 
+  const passcodeAllowed = authStatus.passcodeAuthAllowed !== false;
   const techMode = authStatus.technicianMode ?? 'needs_setup';
   const canUpdate = authStatus.authenticated && (authStatus.role === 'technician' || authStatus.role === 'manager');
 
@@ -83,13 +83,11 @@ export function TechnicianWorkspaceView({
     setAuthError(null);
     setAuthBusy(true);
     try {
-      const chosenTech = technicians.find((t) => t.id === selectedTechId);
-      const nameToUse = chosenTech?.name || techName.trim() || 'Maintenance Technician';
-      const userIdToUse = chosenTech?.id || null;
+      const nameToUse = techName.trim() || 'Maintenance Technician';
       const res =
         techMode === 'needs_setup'
-          ? await guardianApi.claimTechnicianPasscode(passcode, nameToUse, userIdToUse)
-          : await guardianApi.loginTechnician(passcode, nameToUse, userIdToUse);
+          ? await guardianApi.claimTechnicianPasscode(passcode, nameToUse)
+          : await guardianApi.loginTechnician(passcode, nameToUse);
 
       onAuthChange(res.token, {
         ...authStatus,
@@ -226,6 +224,22 @@ export function TechnicianWorkspaceView({
               Sign Out
             </button>
           </div>
+        ) : !passcodeAllowed ? (
+          <div className="flex items-start gap-3">
+            <span className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-[#087EAF]/15 text-[#087EAF] shrink-0">
+              <Lock className="h-5 w-5" />
+            </span>
+            <div>
+              <h2 className="text-[14px] font-semibold text-[#17212B]">
+                Verified FactoryOps SSO Session Required
+              </h2>
+              <p className="mt-0.5 text-[12px] text-[#475569]">
+                Shared passcode login is disabled in production. Open Guardian from the main
+                FactoryOps application with your Technician or Manager account to view and update
+                assigned work orders.
+              </p>
+            </div>
+          </div>
         ) : (
           <form onSubmit={handleTechAuth} className="space-y-4">
             <div className="flex items-start gap-3">
@@ -235,45 +249,21 @@ export function TechnicianWorkspaceView({
               <div>
                 <h2 className="text-[14px] font-semibold text-[#17212B]">
                   {techMode === 'needs_setup'
-                    ? 'Initialize Technician Workspace Passcode'
-                    : 'Technician Sign-In Required for Work-Order Updates'}
+                    ? 'Initialize Technician Workspace Passcode (Dev Only)'
+                    : 'Technician Sign-In Required for Work-Order Updates (Dev Only)'}
                 </h2>
                 <p className="mt-0.5 text-[12px] text-[#475569]">
                   {techMode === 'needs_setup'
-                    ? 'Set a separate technician passcode to gate shop-floor execution updates. Technicians cannot approve recommendations or bypass manager approval.'
-                    : 'Sign in with the technician passcode to accept work orders, log maintenance findings, and confirm completion.'}
+                    ? 'Development only: set a technician passcode for local testing. Production requires FactoryOps SSO.'
+                    : 'Development only: individual technician identity and factory scope require FactoryOps SSO.'}
                 </p>
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-4 sm:items-end">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 sm:items-end">
               <div>
                 <label className="block text-[12px] font-medium text-[#475569] mb-1">
-                  FactoryOps Staff Profile
-                </label>
-                <select
-                  value={selectedTechId}
-                  onChange={(e) => {
-                    const id = e.target.value;
-                    setSelectedTechId(id);
-                    const match = technicians.find((t) => t.id === id);
-                    if (match) setTechName(match.name);
-                  }}
-                  className="w-full rounded-lg border border-[#E5EAE8] bg-white px-3 py-2 text-[13px] text-[#17212B] focus:border-[#087EAF] focus:outline-none"
-                >
-                  <option value="">Manual name entry</option>
-                  {technicians
-                    .filter((t) => t.role.toUpperCase() === 'TECHNICIAN')
-                    .map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.name} ({t.role}{t.factoryId ? ` · ${t.factoryId}` : ''})
-                      </option>
-                    ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-[12px] font-medium text-[#475569] mb-1">
-                  Technician Name
+                  Technician Label
                 </label>
                 <input
                   type="text"

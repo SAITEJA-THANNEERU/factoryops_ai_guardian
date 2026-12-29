@@ -6,6 +6,7 @@ import type {
   SopReference,
   TechnicianProfile,
 } from '../../../src/types/guardian.ts';
+import { DENY_ALL_FACTORY_SCOPE } from '../../core/auth.ts';
 import { discoverFactoryOpsSchema, getServerSupabaseClient } from './schemaDiscovery.ts';
 
 export interface DomainQueryResult {
@@ -99,6 +100,16 @@ export async function queryDomainTable(
     schema?: SchemaDiscoveryResult;
   } = {}
 ): Promise<DomainQueryResult> {
+  if (options.factoryFilter === DENY_ALL_FACTORY_SCOPE) {
+    return {
+      role,
+      tableName: null,
+      available: true,
+      rows: [],
+      totalCount: 0,
+      note: 'Access denied: session lacks a verified factory assignment.',
+    };
+  }
   const schema = options.schema ?? (await discoverFactoryOpsSchema());
   const limit = Math.min(Math.max(options.limit ?? 40, 1), 300);
 
@@ -362,6 +373,14 @@ export async function querySopsFromSupabase(
   schema?: SchemaDiscoveryResult,
   factoryFilter?: string | null
 ): Promise<{ available: boolean; tableName: string | null; references: SopReference[]; note: string }> {
+  if (factoryFilter === DENY_ALL_FACTORY_SCOPE) {
+    return {
+      available: true,
+      tableName: null,
+      references: [],
+      note: 'Access denied: session lacks a verified factory assignment.',
+    };
+  }
   const resolvedSchema = schema ?? (await discoverFactoryOpsSchema());
   const sopsRes = await queryDomainTable('sops', {
     limit: 25,
@@ -446,6 +465,14 @@ export async function queryRagDocumentsFromSupabase(
   topK = 4,
   factoryFilter?: string | null
 ): Promise<{ available: boolean; tableName: string | null; references: SopReference[]; note: string }> {
+  if (factoryFilter === DENY_ALL_FACTORY_SCOPE) {
+    return {
+      available: true,
+      tableName: null,
+      references: [],
+      note: 'Access denied: session lacks a verified factory assignment.',
+    };
+  }
   const { client } = getServerSupabaseClient();
   if (!client) {
     return {
@@ -606,6 +633,9 @@ export async function resolveFactoryContextForMachine(
   schema?: SchemaDiscoveryResult,
   factoryFilter?: string | null
 ): Promise<{ factoryId: string | null; machineName: string | null; lineId: string | null; lineName: string | null }> {
+  if (factoryFilter === DENY_ALL_FACTORY_SCOPE) {
+    return { factoryId: null, machineName: null, lineId: null, lineName: null };
+  }
   const resolvedSchema = schema ?? (await discoverFactoryOpsSchema());
   if (resolvedSchema.status !== 'connected') {
     return { factoryId: factoryFilter ?? null, machineName: null, lineId: null, lineName: null };
@@ -803,6 +833,12 @@ export async function verifyMachineRecoveryFromDatabase(
     | 'telemetry_unavailable';
   details: string;
 }> {
+  if (factoryFilter === DENY_ALL_FACTORY_SCOPE) {
+    return {
+      verificationStatus: 'telemetry_unavailable',
+      details: 'Access denied: session lacks a verified factory assignment.',
+    };
+  }
   if (!targetMachine) {
     return {
       verificationStatus: 'verification_pending',
@@ -867,6 +903,7 @@ export async function verifyMachineRecoveryFromDatabase(
  * from the existing FactoryOps `users` table (NEVER selects password_hash, salt, or email).
  */
 export async function fetchFactoryTechnicians(factoryFilter?: string | null): Promise<TechnicianProfile[]> {
+  if (factoryFilter === DENY_ALL_FACTORY_SCOPE) return [];
   const schema = await discoverFactoryOpsSchema();
   if (schema.status !== 'connected') return [];
   const usersTable = schema.tables.find((t) => t.name === 'users');
@@ -980,7 +1017,7 @@ export async function captureMachineTelemetrySnapshot(
   factoryFilter?: string | null
 ): Promise<MachineTelemetrySnapshot> {
   const capturedAt = new Date().toISOString();
-  if (!targetMachine) {
+  if (!targetMachine || factoryFilter === DENY_ALL_FACTORY_SCOPE) {
     return {
       capturedAt,
       machineId: null,

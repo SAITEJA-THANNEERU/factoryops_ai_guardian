@@ -71,12 +71,37 @@ export function parseBooleanEnv(value: string | undefined): boolean {
 }
 
 /**
+ * Returns true when running in production (NODE_ENV === 'production', case-insensitive).
+ */
+export function isProductionEnv(): boolean {
+  return (process.env.NODE_ENV?.trim().toLowerCase() || 'development') === 'production';
+}
+
+export const TRUSTED_FACTORYOPS_FRAME_ORIGIN = 'https://factoryops.ai.studio';
+
+/**
+ * Returns the strict CSP frame-ancestors directive permitting embedding only from
+ * the official FactoryOps origin (never wildcard '*').
+ */
+export function getFrameAncestorsCsp(): string {
+  return `frame-ancestors ${TRUSTED_FACTORYOPS_FRAME_ORIGIN}`;
+}
+
+/**
+ * Returns true only outside production. Shared passcode login and profile claiming
+ * are unconditionally disabled when NODE_ENV === 'production'.
+ */
+export function isPasscodeAuthAllowed(): boolean {
+  return !isProductionEnv();
+}
+
+/**
  * Returns the effective authentication enforcement policy dynamically from process.env.
  * In production (NODE_ENV === 'production'), authentication is unconditionally required
  * and cannot be disabled by missing, empty, false, or invalid GUARDIAN_REQUIRE_AUTH values.
  */
 export function getAuthEnforcementMode(): 'production_enforced' | 'env_enabled' | 'env_disabled' {
-  if ((process.env.NODE_ENV?.trim().toLowerCase() || 'development') === 'production') {
+  if (isProductionEnv()) {
     return 'production_enforced';
   }
   return parseBooleanEnv(process.env.GUARDIAN_REQUIRE_AUTH) ? 'env_enabled' : 'env_disabled';
