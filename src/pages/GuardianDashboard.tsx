@@ -217,7 +217,9 @@ export function GuardianDashboard({
     {
       label: 'Sensor Anomalies',
       value: formatMetric(overview.metrics.sensorAnomalies),
-      sub: 'Logged in data_quality_metrics',
+      sub: overview.supabase.domainMapping.quality_defects
+        ? `Logged in ${overview.supabase.domainMapping.quality_defects}`
+        : 'No quality table mapped',
       icon: CheckCircle2,
       action: () => onNavigate('activity'),
       actionLabel: 'History',
@@ -236,17 +238,29 @@ export function GuardianDashboard({
               </h1>
               <span
                 className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
-                  dbConnected
+                  overview.guardianStatus === 'operational'
                     ? 'bg-[#ECFDF5] text-[#059669]'
-                    : 'bg-[#FFFBEB] text-[#B45309]'
+                    : overview.guardianStatus === 'degraded'
+                      ? 'bg-[#FFF1F2] text-[#E11D48]'
+                      : 'bg-[#FFFBEB] text-[#B45309]'
                 }`}
               >
                 <span
                   className={`h-1.5 w-1.5 rounded-full ${
-                    dbConnected ? 'bg-[#10B981]' : 'bg-[#F59E0B]'
+                    overview.guardianStatus === 'operational'
+                      ? 'bg-[#10B981]'
+                      : overview.guardianStatus === 'degraded'
+                        ? 'bg-[#F43F5E]'
+                        : 'bg-[#F59E0B]'
                   }`}
                 />
-                {dbConnected ? 'Live Data' : 'Pending Setup'}
+                {overview.guardianStatus === 'operational'
+                  ? 'Operational'
+                  : overview.guardianStatus === 'degraded_no_llm'
+                    ? 'AI Key Required'
+                    : overview.guardianStatus === 'degraded_no_database'
+                      ? 'DB Pending'
+                      : 'Degraded'}
               </span>
             </div>
             <p className="text-[13px] text-[#64748B]">
@@ -328,11 +342,13 @@ export function GuardianDashboard({
             </span>
             <span className="inline-flex items-center gap-1.5 rounded-md border border-[#E5EAE8] bg-[#FAFCF9] px-2.5 py-1 text-[11px] font-medium text-[#17212B]">
               External RAG:{' '}
-              {overview.rag.state === 'connected'
-                ? 'Connected'
-                : overview.rag.state === 'error'
-                  ? 'Offline (DB SOPs Active)'
-                  : 'Standby'}
+              {overview.rag.healthStage === 'authenticated' || overview.rag.authenticatedVerified
+                ? 'Authenticated'
+                : overview.rag.healthStage === 'healthy'
+                  ? 'Healthy (/chat unverified)'
+                  : overview.rag.state === 'error'
+                    ? 'Degraded (DB SOPs Active)'
+                    : 'Standby'}
             </span>
             <span className="inline-flex items-center gap-1.5 rounded-md border border-[#E5EAE8] bg-[#FAFCF9] px-2.5 py-1 text-[11px] font-medium text-[#64748B]">
               ML Service: {overview.ml.state === 'connected' ? 'Connected' : 'Optional (Unset)'}

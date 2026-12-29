@@ -68,8 +68,33 @@ const NAV_ITEMS: Array<{ key: TabKey; label: string; icon: typeof LayoutDashboar
   { key: 'schema', label: 'Schema & Integrations', icon: Database },
 ];
 
+const VALID_TABS: readonly TabKey[] = [
+  'overview',
+  'chat',
+  'investigations',
+  'recommendations',
+  'approvals',
+  'technician',
+  'resolutions',
+  'activity',
+  'schema',
+];
+
+function readInitialTab(): TabKey {
+  if (typeof window === 'undefined') return 'overview';
+  const hashKey = window.location.hash.replace(/^#\/?/, '').split('?')[0].toLowerCase();
+  if ((VALID_TABS as readonly string[]).includes(hashKey)) {
+    return hashKey as TabKey;
+  }
+  const pathKey = window.location.pathname.replace(/^\/+|\/+$/g, '').split('/')[0].toLowerCase();
+  if ((VALID_TABS as readonly string[]).includes(pathKey)) {
+    return pathKey as TabKey;
+  }
+  return 'overview';
+}
+
 export default function App() {
-  const [activeTab, setActiveTab] = useState<TabKey>('overview');
+  const [activeTab, setActiveTab] = useState<TabKey>(readInitialTab);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [globalSearch, setGlobalSearch] = useState('');
@@ -213,14 +238,17 @@ export default function App() {
     }));
   }
 
-  // Safe FactoryOps SSO bridge listener (origin-checked; never trusts client-supplied role claims)
+  // Safe FactoryOps SSO bridge listener (explicit origin allowlist; never trusts arbitrary referrer or client-supplied role claims)
   useEffect(() => {
     const trustedOrigins = new Set<string>([window.location.origin]);
-    if (document.referrer) {
+    const configuredParent = (import.meta.env.VITE_TRUSTED_PARENT_ORIGIN as string | undefined) ?? '';
+    for (const raw of configuredParent.split(',')) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
       try {
-        trustedOrigins.add(new URL(document.referrer).origin);
+        trustedOrigins.add(new URL(trimmed).origin);
       } catch {
-        // ignore invalid referrer
+        // ignore invalid configured origin
       }
     }
 
@@ -259,6 +287,14 @@ export default function App() {
   }, [authToken]);
 
   useEffect(() => {
+    const onHashChange = () => {
+      setActiveTab(readInitialTab());
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  useEffect(() => {
     loadAll(false);
     // Intentionally run once on mount & when authToken changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -271,7 +307,16 @@ export default function App() {
   const activeWorkOrderCount = resolutions.filter((r) => r.workflowStatus !== 'verified').length;
 
   function handleNavigate(tab: string) {
-    setActiveTab(tab as TabKey);
+    const nextTab = (VALID_TABS as readonly string[]).includes(tab) ? (tab as TabKey) : 'overview';
+    setActiveTab(nextTab);
+    try {
+      const targetHash = nextTab === 'overview' ? '' : `#/${nextTab}`;
+      if (window.location.hash !== targetHash) {
+        window.history.replaceState(null, '', targetHash || window.location.pathname + window.location.search);
+      }
+    } catch {
+      // ignore history errors inside restricted frames
+    }
     setMobileNavOpen(false);
     setNotifOpen(false);
   }
@@ -366,9 +411,10 @@ export default function App() {
   }
 
   const dbConnected = overview?.supabase.status === 'connected';
-  const ragExternalConnected = overview?.rag.state === 'connected';
+  const ragExternalVerified = overview?.rag.healthStage === 'authenticated' || Boolean(overview?.rag.authenticatedVerified);
+  const ragHealthOnly = !ragExternalVerified && overview?.rag.healthStage === 'healthy';
   const hasSupabaseSops = Boolean(overview?.supabase.domainMapping.sops);
-  const bellCount = unreadNotifCount || pendingApprovalCount;
+  const bellCount = unreadNotifCount;
 
   return (
     <div className="min-h-screen bg-[#FAFCF9] text-[#17212B] flex flex-col">
@@ -455,18 +501,20 @@ export default function App() {
 
             <div
               className={`hidden 2xl:inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium whitespace-nowrap ${
-                ragExternalConnected
+                ragExternalVerified
                   ? 'border-[#A7F3D0] bg-[#ECFDF5] text-[#059669]'
-                  : hasSupabaseSops
+                  : ragHealthOnly || hasSupabaseSops
                     ? 'border-[#BAE6FD] bg-[#EAF5FA] text-[#087EAF]'
                     : 'border-[#E5EAE8] bg-[#F4F7F6] text-[#64748B]'
               }`}
             >
-              {ragExternalConnected
+              {ragExternalVerified
                 ? 'External RAG'
-                : hasSupabaseSops
-                  ? 'SOPs / Docs RAG'
-                  : 'RAG Standby'}
+                : ragHealthOnly
+                  ? 'RAG Unverified'
+                  : hasSupabaseSops
+                    ? 'SOPs / Docs RAG'
+                    : 'RAG Standby'}
             </div>
 
             {/* Notification Center Popover Trigger */}
@@ -767,18 +815,20 @@ export default function App() {
                 <span>Knowledge (RAG)</span>
                 <span
                   className={
-                    ragExternalConnected
+                    ragExternalVerified
                       ? 'text-[#10B981] font-semibold'
-                      : hasSupabaseSops
+                      : ragHealthOnly || hasSupabaseSops
                         ? 'text-[#087EAF] font-semibold'
                         : 'text-[#94A3B8]'
                   }
                 >
-                  {ragExternalConnected
+                  {ragExternalVerified
                     ? 'External RAG'
-                    : hasSupabaseSops
-                      ? 'DB SOPs/Docs'
-                      : 'Standby'}
+                    : ragHealthOnly
+                      ? 'RAG Unverified'
+                      : hasSupabaseSops
+                        ? 'DB SOPs/Docs'
+                        : 'Standby'}
                 </span>
               </div>
             </div>
@@ -815,6 +865,7 @@ export default function App() {
             messages={messages}
             machines={overview?.machinesSnapshot.map((m) => ({ id: m.id, name: m.name })) ?? []}
             mlConfigured={overview?.ml.state === 'connected'}
+            authStatus={authStatus}
             authToken={authToken}
             pendingMachineContext={pendingMachineContext}
             pendingPrompt={pendingPrompt}

@@ -48,6 +48,14 @@ export function ResolutionTrackingView({
   // Periodic Monitoring & Scheduler Panel State
   const [showMonitoring, setShowMonitoring] = useState(false);
   const [monConfig, setMonConfig] = useState<MonitoringConfig | null>(null);
+  const [monHealth, setMonHealth] = useState<{
+    lastMonitoringError?: string | null;
+    lastSchedulerError?: string | null;
+    consecutiveFailures?: number;
+    lastError?: string | null;
+  } | null>(null);
+  const [monIntervalDraft, setMonIntervalDraft] = useState<string>('15');
+  const [schedIntervalDraft, setSchedIntervalDraft] = useState<string>('30');
   const [monAlerts, setMonAlerts] = useState<MonitoringAlert[]>([]);
   const [monJobs, setMonJobs] = useState<ScheduledJobRecord[]>([]);
   const [monBusy, setMonBusy] = useState(false);
@@ -57,8 +65,11 @@ export function ResolutionTrackingView({
 
   async function loadMonitoring() {
     try {
-      const data = await guardianApi.getMonitoringStatus();
+      const data = await guardianApi.getMonitoringStatus(authToken);
       setMonConfig(data.config);
+      setMonHealth(data.health ?? null);
+      setMonIntervalDraft(String(data.config.monitoringIntervalMinutes));
+      setSchedIntervalDraft(String(data.config.schedulerIntervalMinutes));
       setMonAlerts(data.alerts);
       setMonJobs(data.scheduledJobs);
     } catch {
@@ -68,7 +79,8 @@ export function ResolutionTrackingView({
 
   useEffect(() => {
     void loadMonitoring();
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authToken]);
 
   async function handleVerify(id: string) {
     setError(null);
@@ -107,6 +119,29 @@ export function ResolutionTrackingView({
       setMonNote(`Periodic DB polling ${updated.enabled ? 'enabled' : 'paused'}.`);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to update monitoring config');
+    } finally {
+      setMonBusy(false);
+    }
+  }
+
+  async function handleSaveIntervals() {
+    const monMin = Number(monIntervalDraft);
+    const schedMin = Number(schedIntervalDraft);
+    if (!Number.isInteger(monMin) || monMin < 1 || monMin > 1440 || !Number.isInteger(schedMin) || schedMin < 1 || schedMin > 1440) {
+      setError('Intervals must be whole numbers between 1 and 1440 minutes.');
+      return;
+    }
+    setError(null);
+    setMonBusy(true);
+    try {
+      const updated = await guardianApi.updateMonitoringConfig(
+        { monitoringIntervalMinutes: monMin, schedulerIntervalMinutes: schedMin },
+        authToken
+      );
+      setMonConfig(updated);
+      setMonNote(`Updated intervals: poll every ${updated.monitoringIntervalMinutes} min, scheduler every ${updated.schedulerIntervalMinutes} min.`);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to update monitoring intervals');
     } finally {
       setMonBusy(false);
     }
@@ -228,9 +263,41 @@ export function ResolutionTrackingView({
           </div>
 
           {monConfig && (
-            <div className="flex flex-wrap items-center gap-4 text-[12px] text-[#64748B] border-t border-[#E5EAE8] pt-3">
-              <span>Poll interval: <strong className="text-[#17212B]">{monConfig.monitoringIntervalMinutes} min</strong></span>
-              <span>Scheduler interval: <strong className="text-[#17212B]">{monConfig.schedulerIntervalMinutes} min</strong></span>
+            <div className="flex flex-wrap items-center justify-between gap-4 text-[12px] text-[#64748B] border-t border-[#E5EAE8] pt-3">
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="inline-flex items-center gap-1.5">
+                  <span>Poll (min):</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={1440}
+                    disabled={!isManagerAuthed || monBusy}
+                    value={monIntervalDraft}
+                    onChange={(e) => setMonIntervalDraft(e.target.value)}
+                    className="w-16 rounded border border-[#E5EAE8] bg-white px-2 py-1 font-mono text-[12px] text-[#17212B] disabled:opacity-50"
+                  />
+                </label>
+                <label className="inline-flex items-center gap-1.5">
+                  <span>Scheduler (min):</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={1440}
+                    disabled={!isManagerAuthed || monBusy}
+                    value={schedIntervalDraft}
+                    onChange={(e) => setSchedIntervalDraft(e.target.value)}
+                    className="w-16 rounded border border-[#E5EAE8] bg-white px-2 py-1 font-mono text-[12px] text-[#17212B] disabled:opacity-50"
+                  />
+                </label>
+                <button
+                  type="button"
+                  disabled={!isManagerAuthed || monBusy}
+                  onClick={handleSaveIntervals}
+                  className="rounded border border-[#E5EAE8] bg-white px-2.5 py-1 text-[11px] font-medium text-[#17212B] hover:bg-[#F4F7F6] disabled:opacity-40"
+                >
+                  Save Intervals
+                </button>
+              </div>
               <span>
                 Last check:{' '}
                 <strong className="text-[#17212B]">
@@ -239,6 +306,14 @@ export function ResolutionTrackingView({
                     : 'Not run yet'}
                 </strong>
               </span>
+            </div>
+          )}
+
+          {monHealth && ((monHealth.consecutiveFailures ?? 0) > 0 || monHealth.lastError || monHealth.lastMonitoringError || monHealth.lastSchedulerError) && (
+            <div className="rounded-lg border border-[#FECDD3] bg-[#FFF1F2] px-3 py-2 text-[12px] text-[#BE123C]">
+              Monitoring warning ({monHealth.consecutiveFailures ?? 0} consecutive failure(s)):
+              {' '}
+              {monHealth.lastError || monHealth.lastMonitoringError || monHealth.lastSchedulerError}
             </div>
           )}
 

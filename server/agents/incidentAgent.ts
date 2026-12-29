@@ -42,6 +42,7 @@ function toNum(v: unknown): number {
 export async function runIncidentAgent(params: {
   query: string;
   targetMachine: string | null;
+  factoryFilter?: string | null;
   schema: SchemaDiscoveryResult;
 }): Promise<IncidentAgentOutput> {
   const start = Date.now();
@@ -51,11 +52,13 @@ export async function runIncidentAgent(params: {
   const [incidentsRes, defectsRes] = await Promise.all([
     queryDomainTable('incidents', {
       machineFilter: params.targetMachine,
+      factoryFilter: params.factoryFilter,
       limit: 100,
       schema: params.schema,
     }),
     queryDomainTable('quality_defects', {
       machineFilter: params.targetMachine,
+      factoryFilter: params.factoryFilter,
       limit: 25,
       schema: params.schema,
     }),

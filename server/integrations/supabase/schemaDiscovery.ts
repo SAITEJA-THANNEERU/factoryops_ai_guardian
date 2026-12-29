@@ -25,13 +25,13 @@ interface PostgrestOpenApiDoc {
 }
 
 const DOMAIN_PATTERNS: Record<DomainRole, RegExp[]> = {
-  machines: [/^machines?$/i, /equipment/i, /assets?$/i, /lines?$/i, /machine_/i],
-  production: [/production/i, /output/i, /throughput/i, /oee/i, /shift_/i, /anomal/i],
+  machines: [/^machines?$/i, /equipment/i, /assets?$/i, /machine_/i],
+  production: [/production/i, /output/i, /throughput/i, /oee/i, /shift_/i],
   maintenance: [/maintenance/i, /service_log/i, /pm_schedule/i, /repairs?/i],
   incidents: [/incident/i, /alert/i, /downtime/i, /triage/i, /fault/i],
   work_orders: [/work_?order/i, /tickets?/i, /tasks?$/i, /dispatch/i],
   quality_defects: [/defect/i, /quality/i, /inspection/i, /vision/i, /scrap/i],
-  predictions: [/predict/i, /failure_?risk/i, /health_?score/i, /forecast/i, /ml_/i, /rul/i],
+  predictions: [/predict/i, /anomal/i, /failure_?risk/i, /health_?score/i, /forecast/i, /ml_/i, /rul/i],
   sops: [/^sops?$/i, /procedures?/i, /manuals?/i],
   spare_parts: [/spare_?parts?/i, /inventory/i, /parts?$/i],
   factories: [/^factories$/i, /^plants?$/i, /^sites?$/i],

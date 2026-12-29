@@ -13,10 +13,12 @@ import {
   getFactoryFilter,
   getSessionFromRequest,
   getTechnicianAuthMode,
+  hasVerifiedGlobalScope,
   isLoginRateLimited,
   recordFailedLoginAttempt,
   requireAuthenticatedIfConfigured,
   requireManagerAuth,
+  requireSessionFactoryAccess,
   requireTechnicianOrManagerAuth,
   revokeSession,
   revokeSessionsByExternalId,
@@ -48,6 +50,7 @@ import {
   ForbiddenError,
   assignTechnicianToResolution,
   processApprovalDecision,
+  updateApprovalDraft,
   updateResolutionProgress,
   updateTechnicianWorkOrder,
   verifyAndFinalizeResolution,
@@ -58,26 +61,26 @@ import {
 } from '../services/notificationService.ts';
 import {
   applyMonitoringTimers,
+  getMonitoringHealth,
   runPeriodicMonitoringCheck,
   runScheduledFollowUpJobs,
 } from '../services/monitoringService.ts';
 import {
   appendActivity,
   appendMessageToConversation,
-  clearChatHistory,
   createConversation,
   deleteConversation,
   getActivities,
   getApprovalItems,
-  getChatHistory,
   getConversationById,
   getConversationSummaries,
   getInvestigationById,
   getInvestigations,
+  getMonitoringAlertById,
   getMonitoringAlerts,
   getMonitoringConfig,
+  getNotificationById,
   getNotifications,
-  getOrCreateConversation,
   getPersistenceStatus,
   getRecommendations,
   getResolutionById,
@@ -170,6 +173,17 @@ const monitoringConfigSchema = z.object({
   schedulerIntervalMinutes: z.number().int().min(1).max(1440).optional(),
 });
 
+const approvalDraftUpdateSchema = z.object({
+  title: z.string().trim().min(3).max(180).optional(),
+  summary: z.string().trim().min(5).max(2000).optional(),
+  reason: z.string().trim().min(5).max(1200).optional(),
+  steps: z.array(z.string().trim().min(1).max(300)).min(1).max(20).optional(),
+  priority: z.enum(['P1', 'P2', 'P3', 'P4']).optional(),
+  riskLevel: z.enum(['low', 'medium', 'high', 'critical']).optional(),
+  targetMachine: z.string().trim().max(80).nullable().optional(),
+  suggestedAssignee: z.string().trim().max(120).nullable().optional(),
+});
+
 guardianRouter.get('/docs', (_req, res) => {
   res.json({
     service: 'FactoryOps Guardian API',
@@ -177,36 +191,47 @@ guardianRouter.get('/docs', (_req, res) => {
     endpoints: [
       { method: 'GET', path: '/api/health', description: 'Service liveness & readiness summary (no secrets)' },
       { method: 'GET', path: '/api/guardian/auth/status', description: 'Active session role and auth mode status' },
+      { method: 'POST', path: '/api/guardian/auth/bridge', description: 'FactoryOps SSO bridge JWT exchange' },
+      { method: 'POST', path: '/api/guardian/auth/bridge/revoke', description: 'Revoke Guardian session linked to FactoryOps SSO' },
+      { method: 'POST', path: '/api/guardian/auth/claim', description: 'Claim first-run manager passcode (non-global scope)' },
       { method: 'POST', path: '/api/guardian/auth/login', description: 'Manager approval sign-in' },
+      { method: 'POST', path: '/api/guardian/auth/technician/claim', description: 'Claim first-run technician passcode' },
       { method: 'POST', path: '/api/guardian/auth/technician/login', description: 'Technician workspace sign-in' },
       { method: 'POST', path: '/api/guardian/auth/logout', description: 'Revoke active Bearer session token' },
-      { method: 'GET', path: '/api/guardian/technicians', description: 'Safe technician lookup from FactoryOps users table' },
+      { method: 'GET', path: '/api/guardian/technicians', description: 'Factory-scoped safe technician lookup from FactoryOps users table' },
       { method: 'GET', path: '/api/guardian/overview', description: 'Factory overview, metrics, and integration status' },
       { method: 'GET', path: '/api/guardian/schema', description: 'Live PostgREST Supabase schema discovery' },
       { method: 'GET', path: '/api/guardian/agents/status', description: 'Specialized agent readiness & RAG/ML status' },
-      { method: 'GET', path: '/api/guardian/conversations', description: 'List persistent multi-turn conversation threads' },
-      { method: 'POST', path: '/api/guardian/chat', description: 'Execute LangGraph Master Guardian workflow' },
-      { method: 'GET', path: '/api/guardian/investigations', description: 'List operational investigations' },
-      { method: 'GET', path: '/api/guardian/investigations/:id', description: 'Get investigation details' },
-      { method: 'GET', path: '/api/guardian/recommendations', description: 'List decision-engine recommendations' },
-      { method: 'GET', path: '/api/guardian/approvals', description: 'List human approval drafts & review history' },
+      { method: 'POST', path: '/api/guardian/rag/probe', description: 'Authenticated RAG /chat diagnostic probe (Linked Manager auth)' },
+      { method: 'GET', path: '/api/guardian/conversations', description: 'List factory-scoped multi-turn conversation threads' },
+      { method: 'POST', path: '/api/guardian/conversations', description: 'Create conversation thread (Auth required)' },
+      { method: 'GET', path: '/api/guardian/conversations/:id', description: 'Read conversation thread (Factory-scoped)' },
+      { method: 'DELETE', path: '/api/guardian/conversations/:id', description: 'Delete conversation thread & clear RAG history (Auth required)' },
+      { method: 'GET', path: '/api/guardian/chat/history', description: 'Fetch active conversation history (Auth required)' },
+      { method: 'DELETE', path: '/api/guardian/chat/history', description: 'Clear active conversation history (Auth required)' },
+      { method: 'POST', path: '/api/guardian/chat', description: 'Execute LangGraph Master Guardian workflow (Auth required)' },
+      { method: 'GET', path: '/api/guardian/investigations', description: 'List factory-scoped operational investigations' },
+      { method: 'GET', path: '/api/guardian/investigations/:id', description: 'Get investigation details (Factory-scoped)' },
+      { method: 'GET', path: '/api/guardian/recommendations', description: 'List factory-scoped decision-engine recommendations' },
+      { method: 'GET', path: '/api/guardian/approvals', description: 'List factory-scoped human approval drafts & review history' },
+      { method: 'PATCH', path: '/api/guardian/approvals/:id', description: 'Edit & resubmit pending/revision_requested draft (Manager auth)' },
       { method: 'POST', path: '/api/guardian/approvals/:id/decision', description: 'Approve, reject, or revise a draft (Manager auth)' },
-      { method: 'POST', path: '/api/guardian/work-order-drafts', description: 'Create a human-reviewable operational draft' },
-      { method: 'GET', path: '/api/guardian/resolutions', description: 'List resolution tracking & recovery verification' },
-      { method: 'GET', path: '/api/guardian/resolutions/:id/report', description: 'Fetch 13-field final resolution report' },
-      { method: 'POST', path: '/api/guardian/resolutions/:id/assign', description: 'Assign real technician to work order (Manager auth)' },
+      { method: 'POST', path: '/api/guardian/work-order-drafts', description: 'Create a human-reviewable operational draft (Auth required)' },
+      { method: 'GET', path: '/api/guardian/resolutions', description: 'List factory-scoped resolution tracking & recovery verification' },
+      { method: 'GET', path: '/api/guardian/resolutions/:id/report', description: 'Fetch 13-field final resolution report (Factory-scoped)' },
+      { method: 'POST', path: '/api/guardian/resolutions/:id/assign', description: 'Assign same-factory technician to work order (Manager auth)' },
       { method: 'POST', path: '/api/guardian/resolutions/:id/verify', description: 'Verify recovery via live telemetry (Manager auth)' },
       { method: 'PATCH', path: '/api/guardian/resolutions/:id', description: 'Update task progress or run telemetry verification (Manager auth)' },
       { method: 'GET', path: '/api/guardian/technician/work-orders', description: 'List assigned work orders for Technician Workspace' },
       { method: 'POST', path: '/api/guardian/technician/work-orders/:id/update', description: 'Accept, hold, start, or complete work order (Technician/Manager auth)' },
-      { method: 'GET', path: '/api/guardian/notifications', description: 'List in-app notifications & channel status' },
-      { method: 'PATCH', path: '/api/guardian/notifications/:id/read', description: 'Mark notification as read' },
+      { method: 'GET', path: '/api/guardian/notifications', description: 'List factory-scoped in-app notifications & channel status' },
+      { method: 'PATCH', path: '/api/guardian/notifications/:id/read', description: 'Mark notification as read (Auth required)' },
       { method: 'POST', path: '/api/guardian/notifications/:id/retry', description: 'Retry failed notification dispatch (Manager auth)' },
-      { method: 'GET', path: '/api/guardian/monitoring/status', description: 'Periodic monitoring config, alerts & scheduled jobs' },
+      { method: 'GET', path: '/api/guardian/monitoring/status', description: 'Periodic monitoring config, factory-scoped alerts & scheduled jobs' },
       { method: 'PATCH', path: '/api/guardian/monitoring/config', description: 'Configure periodic DB polling intervals (Manager auth)' },
       { method: 'POST', path: '/api/guardian/monitoring/run-now', description: 'Trigger manual periodic monitoring sweep (Manager auth)' },
       { method: 'POST', path: '/api/guardian/monitoring/alerts/:id/resolve', description: 'Mark monitoring alert resolved (Manager auth)' },
-      { method: 'GET', path: '/api/guardian/activity', description: 'Chronological Guardian activity audit log' },
+      { method: 'GET', path: '/api/guardian/activity', description: 'Factory-scoped chronological Guardian activity audit log' },
     ],
   });
 });
@@ -245,18 +270,31 @@ guardianRouter.get('/auth/status', (req, res) => {
 
 // Trusted SSO bridge from main FactoryOps backend (HS256 JWT; role & factory ALWAYS fetched from DB)
 guardianRouter.post('/auth/bridge', async (req, res) => {
+  const clientKey = getClientRateKey(req, 'bridge');
+  const limit = isLoginRateLimited(clientKey);
+  if (limit.limited) {
+    res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+    res.status(429).json({
+      error: `Too many failed bridge authentication attempts. Wait ${limit.retryAfterSeconds}s before retrying.`,
+    });
+    return;
+  }
+
   const cfg = getEnvConfig();
   const parsed = bridgeAuthSchema.safeParse(req.body);
   if (!parsed.success) {
+    recordFailedLoginAttempt(clientKey);
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid bridge token payload' });
     return;
   }
 
   const check = verifyFactoryOpsBridgeJwt(parsed.data.bridgeToken);
   if (!check.valid || !check.userId) {
+    recordFailedLoginAttempt(clientKey);
     res.status(401).json({ error: check.reason || 'Bridge authentication rejected.' });
     return;
   }
+  clearFailedLoginAttempts(clientKey);
 
   const dbUser = await fetchFactoryUserForAuth(check.userId);
   if (!dbUser) {
@@ -309,7 +347,13 @@ guardianRouter.post('/auth/bridge/revoke', (req, res) => {
     const verified = rawToken ? verifyFactoryOpsBridgeJwt(rawToken) : { valid: false };
     if (verified.valid) {
       externalRevokedCount = revokeSessionsByExternalId(parsed.data.externalSessionId);
-    } else if (!bearerRevoked) {
+    } else if (bearerRevoked && bearerRevoked.externalSessionId === parsed.data.externalSessionId) {
+      // Allow a session to revoke its own externalSessionId only
+      externalRevokedCount = revokeSessionsByExternalId(parsed.data.externalSessionId);
+    } else if (bearerRevoked) {
+      res.status(403).json({ error: 'Forbidden: Cannot revoke an external session belonging to another user.' });
+      return;
+    } else {
       res.status(401).json({ error: 'Valid Guardian session or signed bridge token required to revoke external session.' });
       return;
     }
@@ -348,6 +392,13 @@ async function resolveServerUserScopeForLogin(
       error: 'User profile lacks a valid role or required factory_id assignment.',
     };
   }
+  if (derived.ragRole === 'SUPER_ADMIN' || derived.factoryScope === 'GLOBAL') {
+    return {
+      ok: false,
+      status: 403,
+      error: 'SUPER_ADMIN global accounts cannot be bound via shared passcode sign-in. Authenticate via FactoryOps SSO bridge.',
+    };
+  }
   if (guardianRole === 'technician' && derived.ragRole !== 'TECHNICIAN') {
     return {
       ok: false,
@@ -371,13 +422,25 @@ async function resolveServerUserScopeForLogin(
 }
 
 guardianRouter.post('/auth/claim', async (req, res) => {
+  const clientKey = getClientRateKey(req, 'claim');
+  const limit = isLoginRateLimited(clientKey);
+  if (limit.limited) {
+    res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+    res.status(429).json({
+      error: `Too many passcode setup attempts. Wait ${limit.retryAfterSeconds}s before retrying.`,
+    });
+    return;
+  }
+
   const parsed = authCredentialsSchema.safeParse(req.body);
   if (!parsed.success) {
+    recordFailedLoginAttempt(clientKey);
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid credentials payload' });
     return;
   }
   const bound = await resolveServerUserScopeForLogin(parsed.data.userId, 'manager');
   if (!bound.ok) {
+    recordFailedLoginAttempt(clientKey);
     res.status(bound.status).json({ error: bound.error });
     return;
   }
@@ -416,7 +479,7 @@ guardianRouter.post('/auth/claim', async (req, res) => {
 });
 
 guardianRouter.post('/auth/login', async (req, res) => {
-  const clientKey = getClientRateKey(req);
+  const clientKey = getClientRateKey(req, 'manager-login');
   const limit = isLoginRateLimited(clientKey);
   if (limit.limited) {
     res.setHeader('Retry-After', String(limit.retryAfterSeconds));
@@ -495,13 +558,25 @@ guardianRouter.post('/auth/login', async (req, res) => {
 });
 
 guardianRouter.post('/auth/technician/claim', async (req, res) => {
+  const clientKey = getClientRateKey(req, 'tech-claim');
+  const limit = isLoginRateLimited(clientKey);
+  if (limit.limited) {
+    res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+    res.status(429).json({
+      error: `Too many technician setup attempts. Wait ${limit.retryAfterSeconds}s before retrying.`,
+    });
+    return;
+  }
+
   const parsed = authCredentialsSchema.safeParse(req.body);
   if (!parsed.success) {
+    recordFailedLoginAttempt(clientKey);
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid credentials payload' });
     return;
   }
   const bound = await resolveServerUserScopeForLogin(parsed.data.userId, 'technician');
   if (!bound.ok) {
+    recordFailedLoginAttempt(clientKey);
     res.status(bound.status).json({ error: bound.error });
     return;
   }
@@ -539,7 +614,7 @@ guardianRouter.post('/auth/technician/claim', async (req, res) => {
 });
 
 guardianRouter.post('/auth/technician/login', async (req, res) => {
-  const clientKey = getClientRateKey(req);
+  const clientKey = getClientRateKey(req, 'tech-login');
   const limit = isLoginRateLimited(clientKey);
   if (limit.limited) {
     res.setHeader('Retry-After', String(limit.retryAfterSeconds));
@@ -631,10 +706,11 @@ guardianRouter.post('/auth/logout', (req, res) => {
   res.json({ authenticated: false, role: null });
 });
 
-// Safe FactoryOps Technicians Lookup (excludes password_hash, salt, email)
-guardianRouter.get('/technicians', async (_req, res) => {
+// Safe FactoryOps Technicians Lookup (excludes password_hash, salt, email; factory-scoped when authenticated)
+guardianRouter.get('/technicians', requireAuthenticatedIfConfigured, async (req: AuthenticatedRequest, res) => {
   try {
-    const technicians = await fetchFactoryTechnicians();
+    const factoryFilter = getFactoryFilter(req.authSession);
+    const technicians = await fetchFactoryTechnicians(factoryFilter);
     res.json({ technicians });
   } catch (err: unknown) {
     res.status(500).json({
@@ -721,10 +797,18 @@ guardianRouter.get('/agents/status', requireAuthenticatedIfConfigured, async (_r
           technicianMode: getTechnicianAuthMode(),
         },
         storage: {
-          healthStage: persistence.ephemeralWarning ? 'degraded' : 'healthy',
+          healthStage: persistence.supabaseTablesReady
+            ? 'healthy'
+            : persistence.ephemeralWarning
+              ? 'degraded'
+              : 'available',
           backend: persistence.backend,
+          supabaseTablesReady: persistence.supabaseTablesReady,
+          fallbackReason: persistence.fallbackReason,
           ephemeralWarning: persistence.ephemeralWarning,
           migrationFile: persistence.supabaseMigrationFile,
+          lastSyncAt: persistence.lastSyncAt,
+          lastSyncError: persistence.lastSyncError,
         },
       },
       agents: [
@@ -825,7 +909,7 @@ guardianRouter.get('/conversations', requireAuthenticatedIfConfigured, (req: Aut
   res.json({ conversations: getConversationSummaries(getFactoryFilter(req.authSession)) });
 });
 
-guardianRouter.post('/conversations', requireAuthenticatedIfConfigured, (req: AuthenticatedRequest, res) => {
+guardianRouter.post('/conversations', requireTechnicianOrManagerAuth, (req: AuthenticatedRequest, res) => {
   const parsed = createConversationSchema.safeParse(req.body ?? {});
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid conversation payload' });
@@ -844,23 +928,21 @@ guardianRouter.get('/conversations/:id', requireAuthenticatedIfConfigured, (req:
     res.status(404).json({ error: `Conversation '${req.params.id}' not found.` });
     return;
   }
-  const factoryFilter = getFactoryFilter(req.authSession);
-  if (factoryFilter && conv.factoryId && conv.factoryId !== factoryFilter) {
+  if (req.authSession && !requireSessionFactoryAccess(req.authSession, conv.factoryId)) {
     res.status(403).json({ error: 'Forbidden: Conversation belongs to another factory scope.' });
     return;
   }
   res.json(conv);
 });
 
-guardianRouter.delete('/conversations/:id', requireAuthenticatedIfConfigured, async (req: AuthenticatedRequest, res) => {
+guardianRouter.delete('/conversations/:id', requireTechnicianOrManagerAuth, async (req: AuthenticatedRequest, res) => {
   const convId = String(req.params.id);
   const existing = getConversationById(convId);
   if (!existing) {
     res.status(404).json({ error: `Conversation '${convId}' not found.` });
     return;
   }
-  const factoryFilter = getFactoryFilter(req.authSession);
-  if (factoryFilter && existing.factoryId && existing.factoryId !== factoryFilter) {
+  if (!requireSessionFactoryAccess(req.authSession, existing.factoryId)) {
     res.status(403).json({ error: 'Forbidden: Conversation belongs to another factory scope.' });
     return;
   }
@@ -870,31 +952,79 @@ guardianRouter.delete('/conversations/:id', requireAuthenticatedIfConfigured, as
   res.json({ deleted: true, ragHistoryCleared: Boolean(ragClear?.cleared) });
 });
 
-// Guardian Chat & LangGraph Orchestration
-guardianRouter.get('/chat/history', requireAuthenticatedIfConfigured, (_req, res) => {
-  res.json({ messages: getChatHistory() });
+// Guardian Chat & LangGraph Orchestration (Strictly authenticated)
+guardianRouter.get('/chat/history', requireTechnicianOrManagerAuth, (req: AuthenticatedRequest, res) => {
+  const factoryFilter = getFactoryFilter(req.authSession);
+  const latest = getConversationSummaries(factoryFilter)[0];
+  const conv = latest ? getConversationById(latest.id) : undefined;
+  res.json({ messages: conv?.messages ?? [] });
 });
 
-guardianRouter.delete('/chat/history', requireAuthenticatedIfConfigured, async (req: AuthenticatedRequest, res) => {
-  const activeConv = getConversationSummaries(getFactoryFilter(req.authSession))[0];
-  clearChatHistory();
+guardianRouter.delete('/chat/history', requireTechnicianOrManagerAuth, async (req: AuthenticatedRequest, res) => {
+  const factoryFilter = getFactoryFilter(req.authSession);
+  const activeConv = getConversationSummaries(factoryFilter)[0];
+  if (!activeConv) {
+    res.json({ cleared: true, ragHistoryCleared: false });
+    return;
+  }
+  const convRecord = getConversationById(activeConv.id);
+  if (convRecord && !requireSessionFactoryAccess(req.authSession, convRecord.factoryId)) {
+    res.status(403).json({ error: 'Forbidden: Conversation belongs to another factory scope.' });
+    return;
+  }
+  if (convRecord) {
+    convRecord.messages = [];
+    convRecord.messageCount = 0;
+    updateConversationContext(convRecord.id, {
+      activeMachine: null,
+      lastInvestigationId: null,
+      summary: '',
+    });
+  }
   const ragId = buildRagIdentityFromSession(req.authSession ?? null, 'GENERAL');
-  const ragClear =
-    activeConv && ragId.ok ? await clearRagSessionHistory(activeConv.id, ragId.identity) : null;
+  const ragClear = ragId.ok ? await clearRagSessionHistory(activeConv.id, ragId.identity) : null;
   res.json({ cleared: true, ragHistoryCleared: Boolean(ragClear?.cleared) });
 });
 
-guardianRouter.post('/chat', async (req, res) => {
+guardianRouter.post('/chat', requireTechnicianOrManagerAuth, async (req: AuthenticatedRequest, res) => {
   const parsed = chatInputSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid chat input' });
     return;
   }
 
-  const conv = getOrCreateConversation(parsed.data.conversationId);
+  // Derive factory scope, owner, and RAG JWT identity strictly from the verified Guardian server session.
+  // NEVER read role, factory_id, factory_scope, query_scope, or userId from req.body.
+  const session = req.authSession!;
+  const factoryFilter = getFactoryFilter(session);
+  const ragIdentityResult = buildRagIdentityFromSession(session, 'GENERAL');
+
+  let conv = parsed.data.conversationId
+    ? getConversationById(parsed.data.conversationId)
+    : undefined;
+  if (parsed.data.conversationId && conv && !requireSessionFactoryAccess(session, conv.factoryId)) {
+    res.status(403).json({ error: 'Forbidden: Cannot post to a conversation belonging to another factory scope.' });
+    return;
+  }
+  if (!conv) {
+    const existingSummaries = getConversationSummaries(factoryFilter);
+    const existing = existingSummaries[0] ? getConversationById(existingSummaries[0].id) : undefined;
+    conv =
+      existing && !parsed.data.conversationId
+        ? existing
+        : createConversation('Operations Thread', null, {
+            factoryId: factoryFilter,
+            ownerUserId: session.userId ?? null,
+          });
+  }
+
   const lastInvestigation = conv.lastInvestigationId
     ? getInvestigationById(conv.lastInvestigationId) ?? null
     : null;
+  const scopedLastInvestigation =
+    lastInvestigation && requireSessionFactoryAccess(session, lastInvestigation.factoryId)
+      ? lastInvestigation
+      : null;
   const recentTurns = conv.messages.slice(-6).map((m) => ({
     role: m.role,
     content: m.content,
@@ -909,18 +1039,16 @@ guardianRouter.post('/chat', async (req, res) => {
   };
   appendMessageToConversation(conv.id, userMsg);
 
-  // Derive RAG JWT identity strictly from the verified Guardian server session.
-  // NEVER read role, factory_id, factory_scope, query_scope, or userId from req.body.
-  const session = getSessionFromRequest(req);
-  const ragIdentityResult = buildRagIdentityFromSession(session, 'GENERAL');
-
   try {
     const result = await runGuardianOrchestration(parsed.data.message, {
       conversationId: conv.id,
       activeMachine: conv.activeMachine,
       conversationSummary: conv.summary,
       recentTurns,
-      lastInvestigation,
+      lastInvestigation: scopedLastInvestigation,
+      factoryFilter,
+      ownerUserId: session.userId ?? null,
+      actorName: session.operatorName,
       ragIdentity: ragIdentityResult.ok ? ragIdentityResult.identity : null,
     });
 
@@ -982,8 +1110,7 @@ guardianRouter.get('/investigations/:id', requireAuthenticatedIfConfigured, (req
     res.status(404).json({ error: `Investigation '${req.params.id}' not found.` });
     return;
   }
-  const factoryFilter = getFactoryFilter(req.authSession);
-  if (factoryFilter && inv.factoryId && inv.factoryId !== factoryFilter) {
+  if (req.authSession && !requireSessionFactoryAccess(req.authSession, inv.factoryId)) {
     res.status(403).json({ error: 'Forbidden: Investigation belongs to another factory scope.' });
     return;
   }
@@ -991,8 +1118,8 @@ guardianRouter.get('/investigations/:id', requireAuthenticatedIfConfigured, (req
 });
 
 // Recommendations
-guardianRouter.get('/recommendations', requireAuthenticatedIfConfigured, (_req, res) => {
-  res.json({ recommendations: getRecommendations() });
+guardianRouter.get('/recommendations', requireAuthenticatedIfConfigured, (req: AuthenticatedRequest, res) => {
+  res.json({ recommendations: getRecommendations(getFactoryFilter(req.authSession)) });
 });
 
 // Approvals & Manual Operational Drafts
@@ -1000,17 +1127,20 @@ guardianRouter.get('/approvals', requireAuthenticatedIfConfigured, (req: Authent
   res.json({ approvals: getApprovalItems(getFactoryFilter(req.authSession)) });
 });
 
-guardianRouter.post('/work-order-drafts', async (req, res) => {
+guardianRouter.post('/work-order-drafts', requireTechnicianOrManagerAuth, async (req: AuthenticatedRequest, res) => {
   const parsed = manualDraftSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid draft payload' });
     return;
   }
 
+  const session = req.authSession!;
+  const factoryFilter = getFactoryFilter(session);
   const schema = await discoverFactoryOpsSchema();
   const factoryCtx = await resolveFactoryContextForMachine(
     parsed.data.targetMachine || null,
-    schema
+    schema,
+    factoryFilter
   );
   const targetTable =
     parsed.data.actionType === 'work_order'
@@ -1122,6 +1252,8 @@ guardianRouter.post('/work-order-drafts', async (req, res) => {
     reviewedBy: null,
     reviewNotes: null,
     reviewedAt: null,
+    factoryId: factoryCtx.factoryId ?? factoryFilter ?? null,
+    ownerUserId: session.userId ?? null,
     executionResult: null,
     createdAt: now,
   };
@@ -1129,15 +1261,48 @@ guardianRouter.post('/work-order-drafts', async (req, res) => {
   saveApprovalItem(draft);
   appendActivity({
     category: 'approval_decision',
-    actor: 'Operations User',
+    actor: session.operatorName,
     title: `Drafted ${parsed.data.actionType.replace('_', ' ')}: ${draft.title}`,
     details: 'Submitted to Approval Center for manager review.',
     relatedId: draft.id,
+    factoryId: draft.factoryId ?? null,
+    ownerUserId: session.userId ?? null,
     severity: 'info',
   });
 
   res.status(201).json(draft);
 });
+
+guardianRouter.patch(
+  '/approvals/:id',
+  requireManagerAuth,
+  async (req: AuthenticatedRequest, res) => {
+    const parsed = approvalDraftUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid draft update payload' });
+      return;
+    }
+    try {
+      const updated = await updateApprovalDraft({
+        approvalId: String(req.params.id),
+        editorName: req.managerSession?.operatorName || 'Operations Manager',
+        callerFactoryFilter: hasVerifiedGlobalScope(req.managerSession)
+          ? null
+          : getFactoryFilter(req.managerSession),
+        ...parsed.data,
+      });
+      res.json(updated);
+    } catch (err: unknown) {
+      if (err instanceof ForbiddenError) {
+        res.status(403).json({ error: err.message });
+        return;
+      }
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to update approval draft',
+      });
+    }
+  }
+);
 
 guardianRouter.post(
   '/approvals/:id/decision',
@@ -1158,6 +1323,9 @@ guardianRouter.post(
         assignedTechnician: parsed.data.assignedTechnician,
         assignedTechnicianId: parsed.data.assignedTechnicianId,
         expectedCompletionDate: parsed.data.expectedCompletionDate,
+        callerFactoryFilter: hasVerifiedGlobalScope(req.managerSession)
+          ? null
+          : getFactoryFilter(req.managerSession),
         simulateNotificationFailureForTest:
           process.env.NODE_ENV !== 'production'
             ? parsed.data.simulateNotificationFailureForTest
@@ -1165,6 +1333,10 @@ guardianRouter.post(
       });
       res.json(result);
     } catch (err: unknown) {
+      if (err instanceof ForbiddenError) {
+        res.status(403).json({ error: err.message });
+        return;
+      }
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Approval decision failed',
       });
@@ -1183,8 +1355,7 @@ guardianRouter.get('/resolutions/:id/report', requireAuthenticatedIfConfigured, 
     res.status(404).json({ error: `Resolution '${req.params.id}' not found.` });
     return;
   }
-  const factoryFilter = getFactoryFilter(req.authSession);
-  if (factoryFilter && rec.factoryId && rec.factoryId !== factoryFilter) {
+  if (req.authSession && !requireSessionFactoryAccess(req.authSession, rec.factoryId)) {
     res.status(403).json({ error: 'Forbidden: Resolution report belongs to another factory scope.' });
     return;
   }
@@ -1206,10 +1377,17 @@ guardianRouter.post(
         technicianId: parsed.data.technicianId,
         technicianName: parsed.data.technicianName,
         expectedCompletionDate: parsed.data.expectedCompletionDate,
+        callerFactoryFilter: hasVerifiedGlobalScope(req.managerSession)
+          ? null
+          : getFactoryFilter(req.managerSession),
         actorName: req.managerSession?.operatorName || 'Operations Manager',
       });
       res.json(updated);
     } catch (err: unknown) {
+      if (err instanceof ForbiddenError) {
+        res.status(403).json({ error: err.message });
+        return;
+      }
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Technician assignment failed',
       });
@@ -1230,6 +1408,9 @@ guardianRouter.post(
       const updated = await verifyAndFinalizeResolution({
         resolutionId: String(req.params.id),
         actorName: req.managerSession?.operatorName || 'Operations Manager',
+        callerFactoryFilter: hasVerifiedGlobalScope(req.managerSession)
+          ? null
+          : getFactoryFilter(req.managerSession),
         simulateMissingTelemetry:
           process.env.NODE_ENV !== 'production'
             ? parsed.data.simulateMissingTelemetry
@@ -1241,6 +1422,10 @@ guardianRouter.post(
       });
       res.json(updated);
     } catch (err: unknown) {
+      if (err instanceof ForbiddenError) {
+        res.status(403).json({ error: err.message });
+        return;
+      }
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Resolution verification failed',
       });
@@ -1268,10 +1453,17 @@ guardianRouter.patch(
         assignedTechnicianId: parsed.data.assignedTechnicianId,
         expectedCompletionDate: parsed.data.expectedCompletionDate,
         runRecoveryVerification: parsed.data.runRecoveryVerification,
+        callerFactoryFilter: hasVerifiedGlobalScope(req.managerSession)
+          ? null
+          : getFactoryFilter(req.managerSession),
         actorName: req.managerSession?.operatorName || 'Operations Manager',
       });
       res.json(updated);
     } catch (err: unknown) {
+      if (err instanceof ForbiddenError) {
+        res.status(403).json({ error: err.message });
+        return;
+      }
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Resolution update failed',
       });
@@ -1279,9 +1471,16 @@ guardianRouter.patch(
   }
 );
 
-// Technician Workspace
+// Technician Workspace (technicians only see their own assigned work orders when linked)
 guardianRouter.get('/technician/work-orders', requireAuthenticatedIfConfigured, (req: AuthenticatedRequest, res) => {
-  res.json({ workOrders: getResolutionRecords(getFactoryFilter(req.authSession)) });
+  const session = req.authSession;
+  const all = getResolutionRecords(getFactoryFilter(session));
+  if (session?.role === 'technician' && session.userId) {
+    const own = all.filter((r) => !r.assignedTechnicianId || r.assignedTechnicianId === session.userId);
+    res.json({ workOrders: own });
+    return;
+  }
+  res.json({ workOrders: all });
 });
 
 guardianRouter.post(
@@ -1303,6 +1502,7 @@ guardianRouter.post(
         actorName: session?.operatorName || 'Technician',
         actorRole: session?.role || 'technician',
         actorUserId: session?.userId ?? null,
+        callerFactoryFilter: hasVerifiedGlobalScope(session) ? null : getFactoryFilter(session),
         simulateMissingTelemetry:
           process.env.NODE_ENV !== 'production'
             ? parsed.data.simulateMissingTelemetry
@@ -1342,21 +1542,35 @@ guardianRouter.get('/notifications', requireAuthenticatedIfConfigured, (req: Aut
   });
 });
 
-guardianRouter.patch('/notifications/:id/read', (req, res) => {
-  const updated = markNotificationRead(String(req.params.id));
-  if (!updated) {
+guardianRouter.patch('/notifications/:id/read', requireTechnicianOrManagerAuth, (req: AuthenticatedRequest, res) => {
+  const existing = getNotificationById(String(req.params.id));
+  if (!existing) {
     res.status(404).json({ error: `Notification '${req.params.id}' not found.` });
     return;
   }
+  if (!requireSessionFactoryAccess(req.authSession, existing.factoryId)) {
+    res.status(403).json({ error: 'Forbidden: Notification belongs to another factory scope.' });
+    return;
+  }
+  const updated = markNotificationRead(existing.id);
   res.json(updated);
 });
 
 guardianRouter.post(
   '/notifications/:id/retry',
   requireManagerAuth,
-  async (req, res) => {
+  async (req: AuthenticatedRequest, res) => {
+    const existing = getNotificationById(String(req.params.id));
+    if (!existing) {
+      res.status(404).json({ error: `Notification '${req.params.id}' not found.` });
+      return;
+    }
+    if (!requireSessionFactoryAccess(req.managerSession, existing.factoryId)) {
+      res.status(403).json({ error: 'Forbidden: Notification belongs to another factory scope.' });
+      return;
+    }
     try {
-      const retried = await retryNotification(String(req.params.id));
+      const retried = await retryNotification(existing.id);
       res.json(retried);
     } catch (err: unknown) {
       res.status(400).json({
@@ -1367,10 +1581,12 @@ guardianRouter.post(
 );
 
 // Periodic Monitoring & Scheduler
-guardianRouter.get('/monitoring/status', (_req, res) => {
+guardianRouter.get('/monitoring/status', requireAuthenticatedIfConfigured, (req: AuthenticatedRequest, res) => {
+  const factoryFilter = getFactoryFilter(req.authSession);
   res.json({
     config: getMonitoringConfig(),
-    alerts: getMonitoringAlerts(),
+    health: getMonitoringHealth(),
+    alerts: getMonitoringAlerts(factoryFilter),
     scheduledJobs: getScheduledJobs(40),
   });
 });
@@ -1401,6 +1617,7 @@ guardianRouter.patch(
         title: `Updated periodic monitoring (${updated.enabled ? 'enabled' : 'disabled'})`,
         details: `Poll interval: ${updated.monitoringIntervalMinutes}m · Scheduler interval: ${updated.schedulerIntervalMinutes}m (periodic DB polling).`,
         relatedId: null,
+        factoryId: getFactoryFilter(req.managerSession),
         severity: 'info',
       });
       res.json(updated);
@@ -1435,7 +1652,16 @@ guardianRouter.post(
   '/monitoring/alerts/:id/resolve',
   requireManagerAuth,
   (req: AuthenticatedRequest, res) => {
-    const resolved = resolveAlertById(String(req.params.id));
+    const existing = getMonitoringAlertById(String(req.params.id));
+    if (!existing) {
+      res.status(404).json({ error: `Alert '${req.params.id}' not found.` });
+      return;
+    }
+    if (!requireSessionFactoryAccess(req.managerSession, existing.factoryId)) {
+      res.status(403).json({ error: 'Forbidden: Alert belongs to another factory scope.' });
+      return;
+    }
+    const resolved = resolveAlertById(existing.id);
     if (!resolved) {
       res.status(404).json({ error: `Alert '${req.params.id}' not found.` });
       return;
@@ -1446,6 +1672,7 @@ guardianRouter.post(
       title: `Resolved monitoring alert: ${resolved.title}`,
       details: `Dedup key ${resolved.dedupKey} marked resolved.`,
       relatedId: resolved.id,
+      factoryId: resolved.factoryId ?? null,
       severity: 'info',
     });
     res.json(resolved);
@@ -1453,9 +1680,9 @@ guardianRouter.post(
 );
 
 // Activity History
-guardianRouter.get('/activity', (req, res) => {
+guardianRouter.get('/activity', requireAuthenticatedIfConfigured, (req: AuthenticatedRequest, res) => {
   const category = typeof req.query.category === 'string' ? req.query.category : undefined;
   const limitRaw = Number(req.query.limit ?? 100);
   const limit = Number.isNaN(limitRaw) ? 100 : Math.min(Math.max(limitRaw, 1), 300);
-  res.json({ activities: getActivities(category, limit) });
+  res.json({ activities: getActivities(category, limit, getFactoryFilter(req.authSession)) });
 });

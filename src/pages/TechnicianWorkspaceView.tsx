@@ -204,11 +204,18 @@ export function TechnicianWorkspaceView({
                 <span className="ml-1.5 rounded-full border border-[#A7F3D0] bg-white px-2 py-0.5 text-[11px] font-semibold capitalize text-[#059669]">
                   {authStatus.role}
                 </span>
+                <span className="ml-1.5 rounded-full border border-[#BAE6FD] bg-[#EAF5FA] px-2 py-0.5 text-[11px] font-medium text-[#087EAF]">
+                  {authStatus.factoryScope === 'GLOBAL' && authStatus.authSource === 'factoryops_bridge'
+                    ? 'Global Scope'
+                    : authStatus.factoryId
+                      ? `Factory ${authStatus.factoryId}`
+                      : 'Scoped Session'}
+                </span>
               </p>
               <p className="mt-0.5 text-[12px] text-[#475569]">
                 {authStatus.role === 'technician'
-                  ? 'Authorized to accept, execute, hold, and confirm completion on work orders. Manager approval actions remain strictly locked (HTTP 403).'
-                  : 'Manager session active — you can also inspect or update execution status on behalf of maintenance staff.'}
+                  ? 'Scoped to your assigned and unassigned work orders in your factory. Work orders owned by other technicians and manager approval actions remain locked (HTTP 403).'
+                  : 'Manager session active — you can inspect or update execution status within your authorized factory scope.'}
               </p>
             </div>
             <button

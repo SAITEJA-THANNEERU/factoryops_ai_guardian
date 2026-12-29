@@ -93,6 +93,83 @@ function mapWorkflowToLegacyTaskStatus(
   return 'approved';
 }
 
+export async function updateApprovalDraft(params: {
+  approvalId: string;
+  editorName: string;
+  title?: string;
+  summary?: string;
+  reason?: string;
+  steps?: string[];
+  priority?: PriorityLevel;
+  riskLevel?: ApprovalItem['riskLevel'];
+  targetMachine?: string | null;
+  suggestedAssignee?: string | null;
+  callerFactoryFilter?: string | null;
+}): Promise<ApprovalItem> {
+  const item = getApprovalItemById(params.approvalId);
+  if (!item) {
+    throw new Error(`Approval item '${params.approvalId}' not found.`);
+  }
+  if (params.callerFactoryFilter && item.factoryId !== params.callerFactoryFilter) {
+    throw new ForbiddenError('Forbidden: Cannot edit an approval draft belonging to another factory.');
+  }
+  if (item.status !== 'pending' && item.status !== 'revision_requested') {
+    throw new Error(`Only 'pending' or 'revision_requested' drafts can be edited (current status: ${item.status}).`);
+  }
+
+  if (typeof params.title === 'string' && params.title.trim()) {
+    item.title = params.title.trim().slice(0, 180);
+    item.proposedFields = { ...item.proposedFields, title: item.title };
+  }
+  if (typeof params.summary === 'string' && params.summary.trim()) {
+    item.summary = params.summary.trim().slice(0, 2000);
+    item.proposedFields = { ...item.proposedFields, problem_description: item.summary };
+  }
+  if (typeof params.reason === 'string' && params.reason.trim()) {
+    item.reason = params.reason.trim().slice(0, 1200);
+  }
+  if (Array.isArray(params.steps)) {
+    const cleanSteps = params.steps.map((s) => String(s).trim()).filter(Boolean).slice(0, 20);
+    if (cleanSteps.length > 0) item.steps = cleanSteps;
+  }
+  if (params.priority) {
+    item.priority = params.priority;
+    item.proposedFields = { ...item.proposedFields, priority: mapPriorityToLabel(params.priority) };
+  }
+  if (params.riskLevel) {
+    item.riskLevel = params.riskLevel;
+  }
+  if (params.targetMachine !== undefined) {
+    item.targetMachine = params.targetMachine ? params.targetMachine.trim().slice(0, 80) : null;
+    if (item.targetMachine) {
+      item.proposedFields = { ...item.proposedFields, machine_id: item.targetMachine };
+    }
+  }
+  if (params.suggestedAssignee !== undefined) {
+    item.suggestedAssignee = params.suggestedAssignee ? params.suggestedAssignee.trim().slice(0, 120) : null;
+  }
+
+  const wasRevision = item.status === 'revision_requested';
+  item.status = 'pending';
+  item.reviewNotes = wasRevision
+    ? `${item.reviewNotes ? `${item.reviewNotes} — ` : ''}Revised & resubmitted by ${params.editorName}.`
+    : item.reviewNotes;
+  saveApprovalItem(item);
+  updateRecommendationStatus(item.recommendationId, 'pending_review', item.id);
+
+  appendActivity({
+    category: 'approval_decision',
+    actor: params.editorName,
+    title: wasRevision ? `Revised & resubmitted draft: ${item.title}` : `Updated pending draft: ${item.title}`,
+    details: `Draft ${item.id} updated and ready for manager approval.`,
+    relatedId: item.id,
+    factoryId: item.factoryId ?? null,
+    severity: 'info',
+  });
+
+  return item;
+}
+
 export async function processApprovalDecision(params: {
   approvalId: string;
   decision: 'approve' | 'reject' | 'revise';
@@ -101,11 +178,15 @@ export async function processApprovalDecision(params: {
   assignedTechnician?: string;
   assignedTechnicianId?: string;
   expectedCompletionDate?: string;
+  callerFactoryFilter?: string | null;
   simulateNotificationFailureForTest?: boolean;
 }): Promise<{ approval: ApprovalItem; resolution: ResolutionRecord | null }> {
   const item = getApprovalItemById(params.approvalId);
   if (!item) {
     throw new Error(`Approval item '${params.approvalId}' not found.`);
+  }
+  if (params.callerFactoryFilter && item.factoryId !== params.callerFactoryFilter) {
+    throw new ForbiddenError('Forbidden: Cannot decide on an approval item belonging to another factory.');
   }
   if (item.status !== 'pending' && item.status !== 'revision_requested') {
     throw new Error(
@@ -144,6 +225,7 @@ export async function processApprovalDecision(params: {
       title: `Rejected draft: ${item.title}`,
       details: cleanNotes || 'Rejected without additional comments.',
       relatedId: item.id,
+      factoryId: item.factoryId ?? null,
       severity: 'warning',
     });
 
@@ -164,6 +246,7 @@ export async function processApprovalDecision(params: {
       title: `Requested revision: ${item.title}`,
       details: cleanNotes || 'Manager requested revision before execution.',
       relatedId: item.id,
+      factoryId: item.factoryId ?? null,
       severity: 'info',
     });
 
@@ -174,7 +257,10 @@ export async function processApprovalDecision(params: {
   let resolvedTechId: string | null = null;
   let resolvedTechName: string | null = params.assignedTechnician?.trim() || item.suggestedAssignee || null;
   let resolvedFactoryId: string | null =
-    typeof item.proposedFields.factory_id === 'string' ? item.proposedFields.factory_id : null;
+    item.factoryId ??
+    (typeof item.proposedFields.factory_id === 'string' ? item.proposedFields.factory_id : null) ??
+    params.callerFactoryFilter ??
+    null;
 
   if (params.assignedTechnicianId?.trim()) {
     const technicians = await fetchFactoryTechnicians();
@@ -182,6 +268,11 @@ export async function processApprovalDecision(params: {
     if (!matched) {
       throw new Error(
         `Technician ID '${params.assignedTechnicianId.trim()}' was not found in active FactoryOps users.`
+      );
+    }
+    if (resolvedFactoryId && matched.factoryId && matched.factoryId !== resolvedFactoryId) {
+      throw new ForbiddenError(
+        `Forbidden: Technician '${matched.name}' belongs to factory '${matched.factoryId}', which does not match this approval's factory ('${resolvedFactoryId}').`
       );
     }
     resolvedTechId = matched.id;
@@ -196,7 +287,7 @@ export async function processApprovalDecision(params: {
     new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10);
 
   // Capture live BEFORE telemetry snapshot prior to execution (never fabricated)
-  const beforeSnapshot = await captureMachineTelemetrySnapshot(item.targetMachine);
+  const beforeSnapshot = await captureMachineTelemetrySnapshot(item.targetMachine, resolvedFactoryId);
 
   // Enrich official work-order fields with investigation link, technician assignment, and due date
   const baseDescription = String(item.proposedFields.problem_description ?? item.summary ?? '');
@@ -376,6 +467,7 @@ export async function processApprovalDecision(params: {
     title: `Approved action: ${item.title}`,
     details: `${executionResult.message}${resolvedTechName ? ` · Assigned: ${resolvedTechName}` : ' · Unassigned'}${cleanNotes ? ` · Notes: ${cleanNotes}` : ''}`,
     relatedId: item.id,
+    factoryId: resolvedFactoryId,
     severity: 'success',
   });
 
@@ -388,15 +480,19 @@ export async function assignTechnicianToResolution(params: {
   technicianName?: string;
   expectedCompletionDate?: string;
   actorName: string;
+  callerFactoryFilter?: string | null;
 }): Promise<ResolutionRecord> {
   const record = getResolutionById(params.resolutionId);
   if (!record) {
     throw new Error(`Resolution record '${params.resolutionId}' not found.`);
   }
+  if (params.callerFactoryFilter && record.factoryId !== params.callerFactoryFilter) {
+    throw new ForbiddenError('Forbidden: Cannot assign technician on a resolution belonging to another factory.');
+  }
 
   let techId: string | null = null;
   let techName: string | null = params.technicianName?.trim() || null;
-  let factoryId: string | null = null;
+  let factoryId: string | null = record.factoryId ?? null;
 
   if (params.technicianId?.trim()) {
     const technicians = await fetchFactoryTechnicians();
@@ -404,9 +500,17 @@ export async function assignTechnicianToResolution(params: {
     if (!match) {
       throw new Error(`Technician ID '${params.technicianId}' not found in FactoryOps users.`);
     }
+    if (record.factoryId && match.factoryId && match.factoryId !== record.factoryId) {
+      throw new ForbiddenError(
+        `Forbidden: Technician '${match.name}' belongs to factory '${match.factoryId}', not '${record.factoryId}'.`
+      );
+    }
     techId = match.id;
     techName = match.name;
-    factoryId = match.factoryId;
+    if (!factoryId && match.factoryId) {
+      factoryId = match.factoryId;
+      record.factoryId = factoryId;
+    }
   }
 
   if (!techName) {
@@ -422,7 +526,7 @@ export async function assignTechnicianToResolution(params: {
   }
   record.updatedAt = now;
 
-  await updateOfficialWorkOrderStatus(record.workOrderRef, {
+  const woSync = await updateOfficialWorkOrderStatus(record.workOrderRef, {
     technicianId: techId,
     technicianName: techName,
     assignedTo: techName,
@@ -448,7 +552,9 @@ export async function assignTechnicianToResolution(params: {
       stage: 'Technician Assigned',
       actor: params.actorName,
       role: 'manager',
-      summary: `Assigned to ${techName}${techId ? ` (${techId})` : ''}. Notification ${notif.id} (${notif.status}).`,
+      summary: `Assigned to ${techName}${techId ? ` (${techId})` : ''}. Notification ${notif.id} (${notif.status}).${
+        woSync.updated ? ' Official work order synced.' : woSync.reason ? ` Work order sync note: ${woSync.reason}` : ''
+      }`,
     },
     now
   );
@@ -459,9 +565,12 @@ export async function assignTechnicianToResolution(params: {
     category: 'resolution_update',
     actor: params.actorName,
     title: `Assigned ${techName} to ${record.workOrderRef ?? record.id}`,
-    details: `Expected completion: ${record.expectedCompletionDate ?? 'not specified'}. Notification status: ${notif.status}.`,
+    details: `Expected completion: ${record.expectedCompletionDate ?? 'not specified'}. Notification status: ${notif.status}.${
+      !woSync.updated && woSync.reason ? ` Supabase WO sync: ${woSync.reason}` : ''
+    }`,
     relatedId: record.id,
-    severity: 'info',
+    factoryId: record.factoryId ?? null,
+    severity: woSync.updated || !record.supabaseWritten ? 'info' : 'warning',
   });
 
   return record;
@@ -502,12 +611,16 @@ function buildFinalResolutionReport(params: {
 export async function verifyAndFinalizeResolution(params: {
   resolutionId: string;
   actorName: string;
+  callerFactoryFilter?: string | null;
   simulateMissingTelemetry?: boolean;
   simulatePersistentAnomaly?: boolean;
 }): Promise<ResolutionRecord> {
   const record = getResolutionById(params.resolutionId);
   if (!record) {
     throw new Error(`Resolution record '${params.resolutionId}' not found.`);
+  }
+  if (params.callerFactoryFilter && record.factoryId !== params.callerFactoryFilter) {
+    throw new ForbiddenError('Forbidden: Cannot verify a resolution belonging to another factory.');
   }
 
   const now = new Date().toISOString();
@@ -525,7 +638,7 @@ export async function verifyAndFinalizeResolution(params: {
         sourceTable: null,
         dataAvailable: false,
       }
-    : await captureMachineTelemetrySnapshot(record.targetMachine);
+    : await captureMachineTelemetrySnapshot(record.targetMachine, record.factoryId);
 
   if (params.simulatePersistentAnomaly && afterSnapshot.dataAvailable) {
     afterSnapshot.flaggedReasons = [
@@ -567,6 +680,7 @@ export async function verifyAndFinalizeResolution(params: {
     await dispatchNotification({
       recipientName: 'Operations Manager',
       recipientRole: 'manager',
+      factoryId: record.factoryId ?? null,
       title: `Verification Pending (No Telemetry): ${record.workOrderRef ?? record.id}`,
       message: `Technician confirmed completion on ${record.targetMachine ?? 'equipment'}, but live telemetry is unavailable. Manual verification required.`,
       priority: record.priority ?? 'P2',
@@ -581,16 +695,20 @@ export async function verifyAndFinalizeResolution(params: {
     record.verificationStatus = outcome;
     record.verificationDetails = `Post-maintenance live telemetry for ${afterSnapshot.machineName ?? record.targetMachine} still reports anomalies: ${afterSnapshot.flaggedReasons.join('; ')}. Work order reopened.`;
 
-    await updateOfficialWorkOrderStatus(record.workOrderRef, {
+    const reopenSync = await updateOfficialWorkOrderStatus(record.workOrderRef, {
       status: 'Reopened',
     });
+    if (!reopenSync.updated && record.supabaseWritten && reopenSync.reason) {
+      record.verificationDetails += ` (Note: Supabase status sync warning — ${reopenSync.reason})`;
+    }
 
     // Automatically create follow-up Investigation + Recommendation + Pending Approval Draft (NEVER auto-approves!)
     const followInvId = makeId('INV');
     const followRecId = makeId('REC');
     const followAprId = makeId('APR');
     const schema = await discoverFactoryOpsSchema();
-    const factoryCtx = await resolveFactoryContextForMachine(record.targetMachine, schema);
+    const factoryCtx = await resolveFactoryContextForMachine(record.targetMachine, schema, record.factoryId);
+    const followFactoryId = factoryCtx.factoryId ?? record.factoryId ?? null;
     const followWoId = makeId('WO-FUP');
 
     const followInv: InvestigationRecord = {
@@ -605,6 +723,7 @@ export async function verifyAndFinalizeResolution(params: {
       predictiveMaintenanceSummary: 'No external ML prediction fabricated — flagged strictly by live post-maintenance telemetry.',
       contradictions: [],
       missingData: [],
+      factoryId: followFactoryId,
       priority: 'P1',
       riskLevel: 'high',
       agentsInvolved: ['maintenance', 'incident'],
@@ -679,6 +798,7 @@ export async function verifyAndFinalizeResolution(params: {
         targetTable: schema.domainMapping.work_orders,
         proposedFields,
       },
+      factoryId: followFactoryId,
       createdAt: now,
     };
     saveRecommendations([followRec]);
@@ -702,6 +822,7 @@ export async function verifyAndFinalizeResolution(params: {
       reviewedBy: null,
       reviewNotes: null,
       reviewedAt: null,
+      factoryId: followFactoryId,
       executionResult: null,
       createdAt: now,
     };
@@ -741,12 +862,15 @@ export async function verifyAndFinalizeResolution(params: {
     record.verificationDetails = `Verified against live table '${afterSnapshot.sourceTable}': ${afterSnapshot.machineName ?? record.targetMachine} status='${afterSnapshot.status}', health=${afterSnapshot.healthScore ?? 'N/A'}%, OEE=${afterSnapshot.oee ?? 'N/A'}% (0 active flagged reasons).`;
     record.followUpRecommendation = 'Machine recovered to nominal condition. Continue routine periodic monitoring.';
 
-    await updateOfficialWorkOrderStatus(record.workOrderRef, {
+    const completeSync = await updateOfficialWorkOrderStatus(record.workOrderRef, {
       status: 'Completed',
       completedAt: record.completedAt ?? now,
       endTime: record.completedAt ?? now,
       actionTaken: record.technicianFindings || record.completionNotes || undefined,
     });
+    if (!completeSync.updated && record.supabaseWritten && completeSync.reason) {
+      record.verificationDetails += ` (Note: Supabase status sync warning — ${completeSync.reason})`;
+    }
 
     if (inv) {
       updateInvestigationStatus(record.investigationId, 'closed');
@@ -758,7 +882,11 @@ export async function verifyAndFinalizeResolution(params: {
         stage: 'Verified Healthy',
         actor: 'FactoryOps Guardian',
         role: 'guardian',
-        summary: `Live telemetry confirmed nominal recovery on ${afterSnapshot.machineName ?? record.targetMachine}.`,
+        summary: `Live telemetry confirmed nominal recovery on ${afterSnapshot.machineName ?? record.targetMachine}.${
+          !completeSync.updated && record.supabaseWritten && completeSync.reason
+            ? ` Work order sync note: ${completeSync.reason}`
+            : ''
+        }`,
       },
       now
     );
@@ -766,6 +894,7 @@ export async function verifyAndFinalizeResolution(params: {
     await dispatchNotification({
       recipientName: 'Operations Manager',
       recipientRole: 'manager',
+      factoryId: record.factoryId ?? null,
       title: `Verified Resolved: ${record.workOrderRef ?? record.id}`,
       message: `${record.targetMachine ?? 'Equipment'} verified healthy after technician completion. Final Resolution Report generated.`,
       priority: 'P3',
@@ -816,6 +945,7 @@ export async function verifyAndFinalizeResolution(params: {
     title: `Verification ${outcome}: ${record.workOrderRef ?? record.id}`,
     details: `${record.verificationDetails} (Report ${report.id})`,
     relatedId: record.id,
+    factoryId: record.factoryId ?? null,
     severity:
       outcome === 'verified_healthy'
         ? 'success'
@@ -835,12 +965,17 @@ export async function updateTechnicianWorkOrder(params: {
   actorName: string;
   actorRole: 'technician' | 'manager';
   actorUserId?: string | null;
+  callerFactoryFilter?: string | null;
   simulateMissingTelemetry?: boolean;
   simulatePersistentAnomaly?: boolean;
 }): Promise<ResolutionRecord> {
   const record = getResolutionById(params.resolutionId);
   if (!record) {
     throw new Error(`Work order resolution '${params.resolutionId}' not found.`);
+  }
+
+  if (params.callerFactoryFilter && record.factoryId !== params.callerFactoryFilter) {
+    throw new ForbiddenError('Forbidden: Cannot update a work order belonging to another factory.');
   }
 
   if (record.workflowStatus === 'verified') {
@@ -889,7 +1024,7 @@ export async function updateTechnicianWorkOrder(params: {
     updateInvestigationStatus(record.investigationId, 'monitoring_recovery');
   }
 
-  await updateOfficialWorkOrderStatus(record.workOrderRef, {
+  const techWoSync = await updateOfficialWorkOrderStatus(record.workOrderRef, {
     status: mapWorkflowToWorkOrderStatus(params.workflowStatus),
     startTime: params.workflowStatus === 'in_progress' ? record.startedAt ?? now : undefined,
     endTime: params.workflowStatus === 'completed_awaiting_verification' ? now : undefined,
@@ -906,16 +1041,22 @@ export async function updateTechnicianWorkOrder(params: {
           ? 'Maintenance On Hold'
           : 'Completion Confirmed';
 
+  const syncSuffix =
+    !techWoSync.updated && record.supabaseWritten && techWoSync.reason
+      ? ` (Supabase WO sync warning: ${techWoSync.reason})`
+      : '';
+
   appendTimeline(
     record,
     {
       stage: stageLabel,
       actor: params.actorName,
       role: params.actorRole,
-      summary:
+      summary: `${
         params.completionNotes?.trim() ||
         params.findings?.trim() ||
-        `Status updated to ${params.workflowStatus.replace(/_/g, ' ')}.`,
+        `Status updated to ${params.workflowStatus.replace(/_/g, ' ')}.`
+      }${syncSuffix}`,
     },
     now
   );
@@ -926,9 +1067,10 @@ export async function updateTechnicianWorkOrder(params: {
     category: 'technician_update',
     actor: params.actorName,
     title: `${stageLabel}: ${record.workOrderRef ?? record.id}`,
-    details: `${record.title}${record.technicianFindings ? ` · Findings: ${record.technicianFindings}` : ''}${record.completionNotes ? ` · Notes: ${record.completionNotes}` : ''}`,
+    details: `${record.title}${record.technicianFindings ? ` · Findings: ${record.technicianFindings}` : ''}${record.completionNotes ? ` · Notes: ${record.completionNotes}` : ''}${syncSuffix}`,
     relatedId: record.id,
-    severity: params.workflowStatus === 'on_hold' ? 'warning' : 'info',
+    factoryId: record.factoryId ?? null,
+    severity: !techWoSync.updated && record.supabaseWritten ? 'warning' : params.workflowStatus === 'on_hold' ? 'warning' : 'info',
   });
 
   // Automatically trigger Guardian live telemetry verification upon technician confirmation!
@@ -936,6 +1078,7 @@ export async function updateTechnicianWorkOrder(params: {
     return verifyAndFinalizeResolution({
       resolutionId: record.id,
       actorName: 'FactoryOps Guardian',
+      callerFactoryFilter: params.callerFactoryFilter,
       simulateMissingTelemetry: params.simulateMissingTelemetry,
       simulatePersistentAnomaly: params.simulatePersistentAnomaly,
     });
@@ -952,10 +1095,14 @@ export async function updateResolutionProgress(params: {
   expectedCompletionDate?: string;
   runRecoveryVerification?: boolean;
   actorName: string;
+  callerFactoryFilter?: string | null;
 }): Promise<ResolutionRecord> {
   const record = getResolutionById(params.resolutionId);
   if (!record) {
     throw new Error(`Resolution record '${params.resolutionId}' not found.`);
+  }
+  if (params.callerFactoryFilter && record.factoryId !== params.callerFactoryFilter) {
+    throw new ForbiddenError('Forbidden: Cannot update a resolution belonging to another factory.');
   }
 
   if (params.assignedTechnicianId || params.assignedTechnician?.trim()) {
@@ -965,6 +1112,7 @@ export async function updateResolutionProgress(params: {
       technicianName: params.assignedTechnician,
       expectedCompletionDate: params.expectedCompletionDate,
       actorName: params.actorName,
+      callerFactoryFilter: params.callerFactoryFilter,
     });
   }
 
@@ -994,6 +1142,7 @@ export async function updateResolutionProgress(params: {
     return verifyAndFinalizeResolution({
       resolutionId: refreshed.id,
       actorName: params.actorName,
+      callerFactoryFilter: params.callerFactoryFilter,
     });
   }
 

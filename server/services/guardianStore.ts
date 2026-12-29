@@ -21,6 +21,23 @@ import {
   type ClaimedCredentialRecord,
 } from '../core/auth.ts';
 import { getEnvConfig } from '../core/config.ts';
+import {
+  deleteConversationFromSupabase,
+  getRepositoryStatus,
+  loadGuardianStateFromSupabase,
+  migrateLocalRecordsToSupabase,
+  syncActivityToSupabase,
+  syncApprovalToSupabase,
+  syncConversationToSupabase,
+  syncCredentialToSupabase,
+  syncInvestigationToSupabase,
+  syncMonitoringAlertToSupabase,
+  syncMonitoringConfigToSupabase,
+  syncNotificationToSupabase,
+  syncRecommendationToSupabase,
+  syncResolutionToSupabase,
+  syncScheduledJobToSupabase,
+} from './guardianRepository.ts';
 
 interface GuardianStateSnapshot {
   investigations: InvestigationRecord[];
@@ -143,6 +160,7 @@ bindCredentialStorage(
   (cred) => {
     state.claimedManagerCredential = cred;
     persistState();
+    syncCredentialToSupabase('manager', cred);
   }
 );
 
@@ -151,17 +169,126 @@ bindTechnicianCredentialStorage(
   (cred) => {
     state.claimedTechnicianCredential = cred;
     persistState();
+    syncCredentialToSupabase('technician', cred);
   }
 );
 
+let hydrationPromise: Promise<void> | null = null;
+
+function mergeById<T extends { id: string }>(
+  remoteItems: T[],
+  localItems: T[]
+): { merged: T[]; localOnly: T[] } {
+  const remoteIds = new Set(remoteItems.map((item) => item.id));
+  const localOnly = localItems.filter((item) => !remoteIds.has(item.id));
+  return {
+    merged: [...remoteItems, ...localOnly],
+    localOnly,
+  };
+}
+
+/**
+ * Hydrates in-memory Guardian state from Supabase when dedicated `guardian_*` tables exist.
+ * Preserves and safely migrates any local-only JSON records (by ID) without overwriting remote rows.
+ */
+export function hydrateStoreFromSupabase(): Promise<void> {
+  if (hydrationPromise) return hydrationPromise;
+  hydrationPromise = (async () => {
+    const remote = await loadGuardianStateFromSupabase();
+    if (!remote) return;
+
+    const convMerge = mergeById(remote.conversations, state.conversations);
+    const invMerge = mergeById(remote.investigations, state.investigations);
+    const recMerge = mergeById(remote.recommendations, state.recommendations);
+    const appMerge = mergeById(remote.approvals, state.approvals);
+    const resMerge = mergeById(remote.resolutions, state.resolutions);
+    const notifMerge = mergeById(remote.notifications, state.notifications);
+    const alertMerge = mergeById(remote.monitoringAlerts, state.monitoringAlerts);
+    const jobMerge = mergeById(remote.scheduledJobs, state.scheduledJobs);
+    const actMerge = mergeById(remote.activities, state.activities);
+
+    const localOnlyConfig = !remote.monitoringConfig && fs.existsSync(STATE_FILE)
+      ? state.monitoringConfig
+      : null;
+    const localOnlyManagerCred = !remote.claimedManagerCredential
+      ? state.claimedManagerCredential
+      : null;
+    const localOnlyTechCred = !remote.claimedTechnicianCredential
+      ? state.claimedTechnicianCredential
+      : null;
+
+    const migrationResult = await migrateLocalRecordsToSupabase({
+      conversations: convMerge.localOnly,
+      investigations: invMerge.localOnly,
+      recommendations: recMerge.localOnly,
+      approvals: appMerge.localOnly,
+      resolutions: resMerge.localOnly,
+      notifications: notifMerge.localOnly,
+      monitoringAlerts: alertMerge.localOnly,
+      scheduledJobs: jobMerge.localOnly,
+      activities: actMerge.localOnly,
+      monitoringConfig: localOnlyConfig,
+      claimedManagerCredential: localOnlyManagerCred,
+      claimedTechnicianCredential: localOnlyTechCred,
+    });
+    if (migrationResult.migratedCount > 0 || migrationResult.errorCount > 0) {
+      console.log(
+        `[GuardianStore] Local JSON migration complete: migrated=${migrationResult.migratedCount}, errors=${migrationResult.errorCount}${
+          migrationResult.lastError ? ` (${migrationResult.lastError})` : ''
+        }`
+      );
+    }
+
+    state.conversations = convMerge.merged.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    state.investigations = invMerge.merged.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    state.recommendations = recMerge.merged.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    state.approvals = appMerge.merged.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    state.resolutions = resMerge.merged.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    state.notifications = notifMerge.merged.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    state.monitoringAlerts = alertMerge.merged.sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt));
+    state.scheduledJobs = jobMerge.merged.sort((a, b) => b.ranAt.localeCompare(a.ranAt));
+    state.activities = actMerge.merged.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+
+    if (remote.monitoringConfig) {
+      state.monitoringConfig = {
+        ...state.monitoringConfig,
+        ...remote.monitoringConfig,
+        mode: 'periodic_database_polling',
+      };
+    }
+    if (remote.claimedManagerCredential) state.claimedManagerCredential = remote.claimedManagerCredential;
+    if (remote.claimedTechnicianCredential) state.claimedTechnicianCredential = remote.claimedTechnicianCredential;
+    state.chatHistory = state.conversations[0]?.messages ?? state.chatHistory;
+  })();
+  return hydrationPromise;
+}
+
 export function getPersistenceStatus(): {
-  backend: 'local_json_file';
+  backend: 'supabase' | 'local_json_file';
+  supabaseTablesReady: boolean;
+  fallbackReason: string | null;
   stateFileExists: boolean;
   stateFileBytes: number;
   ephemeralWarning: boolean;
   supabaseMigrationFile: string;
+  lastSyncAt: string | null;
+  lastSyncError: string | null;
+  tablesVerified: string[];
+  missingTables: string[];
+  missingColumns: Record<string, string[]>;
+  roundTripVerified: boolean;
+  roundTripCheckedAt: string | null;
+  roundTripError: string | null;
+  roundTripTablesPassed: string[];
+  localMigrationSummary: {
+    attemptedAt: string | null;
+    migratedCount: number;
+    errorCount: number;
+    lastError: string | null;
+  };
 } {
   const cfg = getEnvConfig();
+  const repo = getRepositoryStatus();
   let exists = false;
   let bytes = 0;
   try {
@@ -174,18 +301,37 @@ export function getPersistenceStatus(): {
     bytes = 0;
   }
   return {
-    backend: 'local_json_file',
+    backend: repo.supabaseTablesReady ? 'supabase' : 'local_json_file',
+    supabaseTablesReady: repo.supabaseTablesReady,
+    fallbackReason: repo.fallbackReason,
     stateFileExists: exists,
     stateFileBytes: bytes,
-    ephemeralWarning: cfg.nodeEnv === 'production' && !cfg.renderDiskMounted,
-    supabaseMigrationFile: 'supabase/migrations/001_guardian_state.sql',
+    ephemeralWarning: !repo.supabaseTablesReady && cfg.nodeEnv === 'production' && !cfg.renderDiskMounted,
+    supabaseMigrationFile: 'supabase/migrations/001_guardian_state.sql + 002_guardian_state_hardening.sql',
+    lastSyncAt: repo.lastSyncAt,
+    lastSyncError: repo.lastSyncError,
+    tablesVerified: repo.tablesVerified,
+    missingTables: repo.missingTables,
+    missingColumns: repo.missingColumns,
+    roundTripVerified: repo.roundTripVerified,
+    roundTripCheckedAt: repo.roundTripCheckedAt,
+    roundTripError: repo.roundTripError,
+    roundTripTablesPassed: repo.roundTripTablesPassed,
+    localMigrationSummary: repo.localMigrationSummary,
   };
 }
 
-function matchesFactoryScope(itemFactoryId: string | null | undefined, filterFactoryId?: string | null): boolean {
+/**
+ * Strict factory scope matching:
+ * - Unfiltered callers (`!filterFactoryId`, reserved for verified SUPER_ADMIN or internal jobs) see all items.
+ * - Single-factory callers NEVER see unscoped (`!itemFactoryId`) or cross-factory records.
+ */
+export function matchesFactoryScope(
+  itemFactoryId: string | null | undefined,
+  filterFactoryId?: string | null
+): boolean {
   if (!filterFactoryId) return true;
-  // Unscoped legacy items remain visible only when no factory scope is stored on them
-  if (!itemFactoryId) return true;
+  if (!itemFactoryId) return false;
   return itemFactoryId === filterFactoryId;
 }
 
@@ -206,13 +352,20 @@ export function appendActivity(
     state.activities = state.activities.slice(0, 500);
   }
   persistState();
+  syncActivityToSupabase(full);
   return full;
 }
 
-export function getActivities(category?: string, limit = 150): ActivityLogEntry[] {
-  const filtered = category
-    ? state.activities.filter((a) => a.category === category)
-    : state.activities;
+export function getActivities(
+  category?: string,
+  limit = 150,
+  factoryId?: string | null
+): ActivityLogEntry[] {
+  const filtered = state.activities.filter((a) => {
+    if (category && a.category !== category) return false;
+    if (!matchesFactoryScope(a.factoryId, factoryId)) return false;
+    return true;
+  });
   return filtered.slice(0, limit);
 }
 
@@ -224,6 +377,7 @@ export function saveInvestigation(record: InvestigationRecord): InvestigationRec
     state.investigations.unshift(record);
   }
   persistState();
+  syncInvestigationToSupabase(record);
   return record;
 }
 
@@ -245,18 +399,21 @@ export function updateInvestigationStatus(
   inv.status = status;
   inv.updatedAt = new Date().toISOString();
   persistState();
+  syncInvestigationToSupabase(inv);
   return inv;
 }
 
 export function saveRecommendations(records: RecommendationRecord[]): void {
   for (const rec of records) {
     state.recommendations.unshift(rec);
+    syncRecommendationToSupabase(rec);
   }
   persistState();
 }
 
-export function getRecommendations(): RecommendationRecord[] {
-  return state.recommendations;
+export function getRecommendations(factoryId?: string | null): RecommendationRecord[] {
+  if (!factoryId) return state.recommendations;
+  return state.recommendations.filter((r) => matchesFactoryScope(r.factoryId, factoryId));
 }
 
 export function getRecommendationById(id: string): RecommendationRecord | undefined {
@@ -275,6 +432,7 @@ export function updateRecommendationStatus(
     rec.approvalItemId = approvalItemId;
   }
   persistState();
+  syncRecommendationToSupabase(rec);
   return rec;
 }
 
@@ -286,6 +444,7 @@ export function saveApprovalItem(item: ApprovalItem): ApprovalItem {
     state.approvals.unshift(item);
   }
   persistState();
+  syncApprovalToSupabase(item);
   return item;
 }
 
@@ -306,6 +465,7 @@ export function saveResolutionRecord(record: ResolutionRecord): ResolutionRecord
     state.resolutions.unshift(record);
   }
   persistState();
+  syncResolutionToSupabase(record);
   return record;
 }
 
@@ -334,6 +494,7 @@ export function saveNotification(notification: NotificationRecord): Notification
     state.notifications = state.notifications.slice(0, 300);
   }
   persistState();
+  syncNotificationToSupabase(notification);
   return notification;
 }
 
@@ -356,6 +517,7 @@ export function markNotificationRead(id: string): NotificationRecord | null {
   notif.isRead = true;
   notif.readAt = new Date().toISOString();
   persistState();
+  syncNotificationToSupabase(notif);
   return notif;
 }
 
@@ -364,8 +526,13 @@ export function getNotificationById(id: string): NotificationRecord | undefined 
 }
 
 // Monitoring Alerts & Config
-export function getMonitoringAlerts(): MonitoringAlert[] {
-  return state.monitoringAlerts;
+export function getMonitoringAlerts(factoryId?: string | null): MonitoringAlert[] {
+  if (!factoryId) return state.monitoringAlerts;
+  return state.monitoringAlerts.filter((a) => matchesFactoryScope(a.factoryId, factoryId));
+}
+
+export function getMonitoringAlertById(id: string): MonitoringAlert | undefined {
+  return state.monitoringAlerts.find((a) => a.id === id);
 }
 
 export function findActiveAlertByDedupKey(dedupKey: string): MonitoringAlert | undefined {
@@ -383,6 +550,7 @@ export function saveMonitoringAlert(alert: MonitoringAlert): MonitoringAlert {
     state.monitoringAlerts = state.monitoringAlerts.slice(0, 200);
   }
   persistState();
+  syncMonitoringAlertToSupabase(alert);
   return alert;
 }
 
@@ -392,6 +560,7 @@ export function resolveAlertById(id: string): MonitoringAlert | null {
   alert.status = 'resolved';
   alert.lastSeenAt = new Date().toISOString();
   persistState();
+  syncMonitoringAlertToSupabase(alert);
   return alert;
 }
 
@@ -406,6 +575,7 @@ export function updateMonitoringConfig(patch: Partial<MonitoringConfig>): Monito
     mode: 'periodic_database_polling',
   };
   persistState();
+  syncMonitoringConfigToSupabase(state.monitoringConfig);
   return state.monitoringConfig;
 }
 
@@ -415,6 +585,7 @@ export function appendScheduledJob(record: ScheduledJobRecord): ScheduledJobReco
     state.scheduledJobs = state.scheduledJobs.slice(0, 100);
   }
   persistState();
+  syncScheduledJobToSupabase(record);
   return record;
 }
 
@@ -450,6 +621,7 @@ export function createConversation(
     state.conversations = state.conversations.slice(0, 40);
   }
   persistState();
+  syncConversationToSupabase(conv);
   return conv;
 }
 
@@ -495,6 +667,7 @@ export function appendMessageToConversation(
 
   state.chatHistory = conv.messages;
   persistState();
+  syncConversationToSupabase(conv);
   return conv;
 }
 
@@ -510,6 +683,7 @@ export function updateConversationContext(
   if (patch.title !== undefined) conv.title = patch.title;
   conv.updatedAt = new Date().toISOString();
   persistState();
+  syncConversationToSupabase(conv);
   return conv;
 }
 
@@ -519,6 +693,7 @@ export function deleteConversation(conversationId: string): boolean {
   if (state.conversations.length !== before) {
     state.chatHistory = state.conversations[0]?.messages ?? [];
     persistState();
+    deleteConversationFromSupabase(conversationId);
     return true;
   }
   return false;
@@ -541,6 +716,7 @@ export function clearChatHistory(): void {
     state.conversations[0].lastInvestigationId = null;
     state.conversations[0].summary = '';
     state.conversations[0].updatedAt = new Date().toISOString();
+    syncConversationToSupabase(state.conversations[0]);
   }
   state.chatHistory = [];
   persistState();

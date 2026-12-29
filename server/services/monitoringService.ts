@@ -29,12 +29,29 @@ import {
   saveRecommendations,
   updateMonitoringConfig,
 } from './guardianStore.ts';
+import { checkMlIntegrationStatus } from '../integrations/ml/mlService.ts';
 import { dispatchNotification } from './notificationService.ts';
 
 let monitoringTimer: ReturnType<typeof setInterval> | null = null;
 let schedulerTimer: ReturnType<typeof setInterval> | null = null;
 let monitoringInFlight = false;
 let schedulerInFlight = false;
+let consecutiveFailures = 0;
+let lastMonitoringError: string | null = null;
+
+export function getMonitoringHealth(): {
+  inFlight: boolean;
+  schedulerInFlight: boolean;
+  consecutiveFailures: number;
+  lastError: string | null;
+} {
+  return {
+    inFlight: monitoringInFlight,
+    schedulerInFlight,
+    consecutiveFailures,
+    lastError: lastMonitoringError,
+  };
+}
 
 function mapPriorityLabel(priority: PriorityLevel): string {
   return priority === 'P1'
@@ -73,7 +90,10 @@ async function stageAlertDraftForHumanApproval(params: {
   const aprId = makeId('APR');
 
   const schema = await discoverFactoryOpsSchema();
-  const factoryCtx = await resolveFactoryContextForMachine(params.machineId, schema);
+  const [factoryCtx, mlStatus] = await Promise.all([
+    resolveFactoryContextForMachine(params.machineId, schema),
+    checkMlIntegrationStatus(schema),
+  ]);
   const workOrderTable = schema.domainMapping.work_orders;
   const genWoId = makeId('WO-MON');
 
@@ -92,9 +112,12 @@ async function stageAlertDraftForHumanApproval(params: {
     incidentHistorySummary:
       params.category === 'critical_incident' ? params.details : 'See Incidents table in Supabase.',
     predictiveMaintenanceSummary:
-      'ML prediction service unconfigured — no automated failure probability fabricated.',
+      mlStatus.state === 'connected'
+        ? `ML source available (${mlStatus.name}): ${mlStatus.message}`
+        : `Predictive ML unavailable (${mlStatus.state}): ${mlStatus.message}`,
     contradictions: [],
     missingData: ['No continuous real-time sensor stream connected; detection is based on periodic DB checks.'],
+    factoryId: factoryCtx.factoryId,
     priority: params.priority,
     riskLevel: params.riskLevel,
     agentsInvolved:
@@ -185,6 +208,7 @@ async function stageAlertDraftForHumanApproval(params: {
       targetTable: workOrderTable,
       proposedFields,
     },
+    factoryId: factoryCtx.factoryId,
     createdAt: now,
   };
   saveRecommendations([rec]);
@@ -208,6 +232,7 @@ async function stageAlertDraftForHumanApproval(params: {
     reviewedBy: null,
     reviewNotes: null,
     reviewedAt: null,
+    factoryId: factoryCtx.factoryId,
     executionResult: null,
     createdAt: now,
   };
@@ -219,6 +244,7 @@ async function stageAlertDraftForHumanApproval(params: {
     category: params.category,
     severity: params.severity,
     machineId: params.machineId,
+    factoryId: factoryCtx.factoryId,
     title: params.title,
     details: params.details,
     status: 'active',
@@ -236,6 +262,7 @@ async function stageAlertDraftForHumanApproval(params: {
     title: `Alert & pending draft staged: ${params.title}`,
     details: `Linked to ${invId} and awaiting manager approval (${aprId}). No autonomous action executed.`,
     relatedId: alert.id,
+    factoryId: factoryCtx.factoryId,
     severity: params.severity === 'critical' ? 'critical' : 'warning',
   });
 
@@ -355,48 +382,88 @@ export async function runPeriodicMonitoringCheck(actor = 'Periodic Monitor'): Pr
 
     if (prodRes.available) {
       productionRowsChecked = prodRes.rows.length;
-      // Check for significant output shortfall (>= 30% below planned) on latest rows
-      let worstDropRow: Record<string, unknown> | null = null;
-      let worstDropPct = 0;
+      // Track worst drop (>= 30% below planned) per machine, alerting up to top 5 affected machines
+      const worstByMachine = new Map<string, { row: Record<string, unknown>; dropPct: number }>();
       for (const row of prodRes.rows) {
         const planned = Number(row.planned_units ?? row.target_units ?? 0);
         const actual = Number(row.actual_units ?? row.output ?? 0);
         if (planned >= 20 && actual >= 0) {
           const dropPct = ((planned - actual) / planned) * 100;
-          if (dropPct >= 30 && dropPct > worstDropPct) {
-            worstDropPct = dropPct;
-            worstDropRow = row;
+          if (dropPct >= 30) {
+            const mKey = typeof row.machine_id === 'string' && row.machine_id.trim()
+              ? row.machine_id.trim()
+              : 'plant';
+            const prev = worstByMachine.get(mKey);
+            if (!prev || dropPct > prev.dropPct) {
+              worstByMachine.set(mKey, { row, dropPct });
+            }
           }
         }
       }
-      if (worstDropRow) {
-        const machineId = typeof worstDropRow.machine_id === 'string' ? worstDropRow.machine_id : null;
-        const dateStr = String(worstDropRow.date ?? worstDropRow.recorded_at ?? '').slice(0, 10);
+      const topDrops = Array.from(worstByMachine.values())
+        .sort((a, b) => b.dropPct - a.dropPct)
+        .slice(0, 5);
+      for (const { row: dropRow, dropPct } of topDrops) {
+        const machineId = typeof dropRow.machine_id === 'string' ? dropRow.machine_id : null;
+        const dateStr = String(dropRow.date ?? dropRow.recorded_at ?? '').slice(0, 10);
         const res = await stageAlertDraftForHumanApproval({
           dedupKey: `production_drop:${machineId ?? 'plant'}:${dateStr}`,
           category: 'production_drop',
-          severity: worstDropPct >= 50 ? 'critical' : 'warning',
+          severity: dropPct >= 50 ? 'critical' : 'warning',
           machineId,
-          title: `Production drop (${worstDropPct.toFixed(1)}% below plan) on ${machineId ?? 'line'}`,
-          details: `Planned ${String(worstDropRow.planned_units ?? worstDropRow.target_units)} vs actual ${String(worstDropRow.actual_units ?? worstDropRow.output)} on ${dateStr}.`,
-          priority: worstDropPct >= 50 ? 'P1' : 'P2',
-          riskLevel: worstDropPct >= 50 ? 'high' : 'medium',
-          evidenceSummary: `Table '${prodRes.tableName}': ${worstDropPct.toFixed(1)}% shortfall on ${dateStr}.`,
+          title: `Production drop (${dropPct.toFixed(1)}% below plan) on ${machineId ?? 'line'}`,
+          details: `Planned ${String(dropRow.planned_units ?? dropRow.target_units)} vs actual ${String(dropRow.actual_units ?? dropRow.output)} on ${dateStr}.`,
+          priority: dropPct >= 50 ? 'P1' : 'P2',
+          riskLevel: dropPct >= 50 ? 'high' : 'medium',
+          evidenceSummary: `Table '${prodRes.tableName}': ${dropPct.toFixed(1)}% shortfall on ${dateStr}.`,
         });
         if (res.createdNew) newAlerts += 1;
         else deduplicatedAlerts += 1;
       }
     }
 
+    const failedSources: string[] = [];
+    if (!machinesRes.available) failedSources.push(`machines (${machinesRes.note})`);
+    if (!incidentsRes.available) failedSources.push(`incidents (${incidentsRes.note})`);
+    if (!prodRes.available) failedSources.push(`production (${prodRes.note})`);
+
+    if (failedSources.length === 3) {
+      consecutiveFailures += 1;
+      lastMonitoringError = `All monitoring queries failed: ${failedSources.join('; ')}`;
+      updateMonitoringConfig({ lastMonitoringRunAt: checkedAt });
+      appendActivity({
+        category: 'monitoring_alert',
+        actor,
+        title: 'Periodic database monitoring failed',
+        details: lastMonitoringError,
+        relatedId: null,
+        severity: 'critical',
+      });
+      return {
+        checkedAt,
+        machinesChecked,
+        incidentsChecked,
+        productionRowsChecked,
+        newAlerts,
+        deduplicatedAlerts,
+        note: lastMonitoringError,
+      };
+    }
+
+    consecutiveFailures = 0;
+    lastMonitoringError = failedSources.length > 0 ? `Partial query failure: ${failedSources.join('; ')}` : null;
+
     updateMonitoringConfig({ lastMonitoringRunAt: checkedAt });
-    const note = `Periodic DB check completed by ${actor}: scanned ${machinesChecked} machines, ${incidentsChecked} incidents, ${productionRowsChecked} production records. Created ${newAlerts} new alert(s), deduplicated ${deduplicatedAlerts} existing.`;
+    const note = `Periodic DB check completed by ${actor}: scanned ${machinesChecked} machines, ${incidentsChecked} incidents, ${productionRowsChecked} production records. Created ${newAlerts} new alert(s), deduplicated ${deduplicatedAlerts} existing.${
+      lastMonitoringError ? ` Warning: ${lastMonitoringError}` : ''
+    }`;
     appendActivity({
       category: 'monitoring_alert',
       actor,
       title: 'Periodic database monitoring sweep completed',
       details: note,
       relatedId: null,
-      severity: newAlerts > 0 ? 'warning' : 'info',
+      severity: failedSources.length > 0 || newAlerts > 0 ? 'warning' : 'info',
     });
 
     return {
@@ -408,6 +475,18 @@ export async function runPeriodicMonitoringCheck(actor = 'Periodic Monitor'): Pr
       deduplicatedAlerts,
       note,
     };
+  } catch (err: unknown) {
+    consecutiveFailures += 1;
+    lastMonitoringError = err instanceof Error ? err.message : 'Unexpected monitoring error';
+    appendActivity({
+      category: 'monitoring_alert',
+      actor,
+      title: 'Periodic monitoring sweep encountered an error',
+      details: lastMonitoringError,
+      relatedId: null,
+      severity: 'critical',
+    });
+    throw err;
   } finally {
     monitoringInFlight = false;
   }
@@ -447,6 +526,7 @@ export async function runScheduledFollowUpJobs(actor = 'Scheduler'): Promise<Sch
           category: 'overdue_work_order',
           severity: 'warning',
           machineId: r.targetMachine,
+          factoryId: r.factoryId ?? null,
           title: `Overdue work order: ${r.workOrderRef ?? r.id}`,
           details: `Expected completion ${r.expectedCompletionDate} has passed; current status is ${r.workflowStatus ?? r.taskStatus}.`,
           status: 'active',
@@ -455,6 +535,17 @@ export async function runScheduledFollowUpJobs(actor = 'Scheduler'): Promise<Sch
           detectedAt: now,
           lastSeenAt: now,
           occurrences: 1,
+        });
+        await dispatchNotification({
+          recipientUserId: r.assignedTechnicianId ?? null,
+          recipientName: r.assignedTechnician ?? 'Operations Manager',
+          recipientRole: r.assignedTechnician ? 'technician' : 'manager',
+          factoryId: r.factoryId ?? null,
+          title: `Overdue Work Order: ${r.workOrderRef ?? r.id}`,
+          message: `Expected completion date ${r.expectedCompletionDate} has passed for ${r.title}.`,
+          priority: r.priority ?? 'P2',
+          relatedResolutionId: r.id,
+          relatedWorkOrderId: r.supabaseWritten ? r.workOrderRef : null,
         });
         overdueCreated += 1;
       }
@@ -478,14 +569,53 @@ export async function runScheduledFollowUpJobs(actor = 'Scheduler'): Promise<Sch
       const ageHrs = (nowMs - Date.parse(r.updatedAt)) / 36e5;
       return ageHrs >= 24;
     });
+    let staleAlertsCreated = 0;
+    for (const r of staleTech) {
+      const dedupKey = `pending_technician_update:${r.id}`;
+      const existing = findActiveAlertByDedupKey(dedupKey);
+      if (existing) {
+        existing.lastSeenAt = now;
+        existing.occurrences += 1;
+        saveMonitoringAlert(existing);
+      } else {
+        saveMonitoringAlert({
+          id: makeId('ALT'),
+          dedupKey,
+          category: 'pending_technician_update',
+          severity: 'warning',
+          machineId: r.targetMachine,
+          factoryId: r.factoryId ?? null,
+          title: `Pending technician update: ${r.workOrderRef ?? r.id}`,
+          details: `No status update for >24h (current stage: ${r.workflowStatus ?? r.taskStatus}).`,
+          status: 'active',
+          linkedInvestigationId: r.investigationId,
+          linkedApprovalId: r.approvalItemId,
+          detectedAt: now,
+          lastSeenAt: now,
+          occurrences: 1,
+        });
+        await dispatchNotification({
+          recipientUserId: r.assignedTechnicianId ?? null,
+          recipientName: r.assignedTechnician ?? 'Operations Manager',
+          recipientRole: r.assignedTechnician ? 'technician' : 'manager',
+          factoryId: r.factoryId ?? null,
+          title: `Status Update Needed: ${r.workOrderRef ?? r.id}`,
+          message: `Task '${r.title}' has not been updated in over 24 hours. Please update progress in Technician Workspace.`,
+          priority: r.priority ?? 'P3',
+          relatedResolutionId: r.id,
+          relatedWorkOrderId: r.supabaseWritten ? r.workOrderRef : null,
+        });
+        staleAlertsCreated += 1;
+      }
+    }
     results.push(
       appendScheduledJob({
         id: makeId('JOB'),
         jobType: 'pending_technician_updates',
         status: 'completed',
         itemsChecked: resolutions.length,
-        alertsGenerated: staleTech.length,
-        summary: `${staleTech.length} active task(s) awaiting technician update >24h.`,
+        alertsGenerated: staleAlertsCreated,
+        summary: `${staleTech.length} active task(s) awaiting technician update >24h (${staleAlertsCreated} new alert(s)).`,
         ranAt: now,
       })
     );
@@ -497,28 +627,104 @@ export async function runScheduledFollowUpJobs(actor = 'Scheduler'): Promise<Sch
         r.verificationStatus === 'verification_pending' ||
         r.verificationStatus === 'insufficient_telemetry'
     );
+    let verifyAlertsCreated = 0;
+    for (const r of awaitingVerify) {
+      const dedupKey = `verification_reminder:${r.id}`;
+      const existing = findActiveAlertByDedupKey(dedupKey);
+      if (existing) {
+        existing.lastSeenAt = now;
+        existing.occurrences += 1;
+        saveMonitoringAlert(existing);
+      } else {
+        saveMonitoringAlert({
+          id: makeId('ALT'),
+          dedupKey,
+          category: 'verification_reminder',
+          severity: 'info',
+          machineId: r.targetMachine,
+          factoryId: r.factoryId ?? null,
+          title: `Verification reminder: ${r.workOrderRef ?? r.id}`,
+          details: `Resolution status '${r.workflowStatus ?? r.taskStatus}' awaits telemetry verification (${r.verificationStatus}).`,
+          status: 'active',
+          linkedInvestigationId: r.investigationId,
+          linkedApprovalId: r.approvalItemId,
+          detectedAt: now,
+          lastSeenAt: now,
+          occurrences: 1,
+        });
+        await dispatchNotification({
+          recipientName: 'Operations Manager',
+          recipientRole: 'manager',
+          factoryId: r.factoryId ?? null,
+          title: `Verification Reminder: ${r.workOrderRef ?? r.id}`,
+          message: `Completed maintenance on ${r.targetMachine ?? 'equipment'} still needs recovery verification (${r.verificationStatus}).`,
+          priority: r.priority ?? 'P3',
+          relatedResolutionId: r.id,
+          relatedWorkOrderId: r.supabaseWritten ? r.workOrderRef : null,
+        });
+        verifyAlertsCreated += 1;
+      }
+    }
     results.push(
       appendScheduledJob({
         id: makeId('JOB'),
         jobType: 'verification_reminders',
         status: 'completed',
         itemsChecked: resolutions.length,
-        alertsGenerated: awaitingVerify.length,
-        summary: `${awaitingVerify.length} action(s) awaiting Guardian telemetry verification.`,
+        alertsGenerated: verifyAlertsCreated,
+        summary: `${awaitingVerify.length} action(s) awaiting telemetry verification (${verifyAlertsCreated} new alert(s)).`,
         ranAt: now,
       })
     );
 
     // 4. Maintenance follow-ups (reopened work orders)
     const reopened = resolutions.filter((r) => r.workflowStatus === 'reopened');
+    let followUpAlertsCreated = 0;
+    for (const r of reopened) {
+      const dedupKey = `overdue_maintenance:${r.id}`;
+      const existing = findActiveAlertByDedupKey(dedupKey);
+      if (existing) {
+        existing.lastSeenAt = now;
+        existing.occurrences += 1;
+        saveMonitoringAlert(existing);
+      } else {
+        saveMonitoringAlert({
+          id: makeId('ALT'),
+          dedupKey,
+          category: 'overdue_maintenance',
+          severity: 'critical',
+          machineId: r.targetMachine,
+          factoryId: r.factoryId ?? null,
+          title: `Follow-up required (reopened): ${r.workOrderRef ?? r.id}`,
+          details: `Post-maintenance telemetry check reopened '${r.title}'. Review follow-up draft in Approval Center.`,
+          status: 'active',
+          linkedInvestigationId: r.followUpInvestigationId ?? r.investigationId,
+          linkedApprovalId: r.approvalItemId,
+          detectedAt: now,
+          lastSeenAt: now,
+          occurrences: 1,
+        });
+        await dispatchNotification({
+          recipientName: 'Operations Manager',
+          recipientRole: 'manager',
+          factoryId: r.factoryId ?? null,
+          title: `Follow-Up Needed: ${r.workOrderRef ?? r.id}`,
+          message: `Reopened work order for ${r.targetMachine ?? 'equipment'} requires review and re-assignment.`,
+          priority: 'P1',
+          relatedResolutionId: r.id,
+          relatedWorkOrderId: r.supabaseWritten ? r.workOrderRef : null,
+        });
+        followUpAlertsCreated += 1;
+      }
+    }
     results.push(
       appendScheduledJob({
         id: makeId('JOB'),
         jobType: 'maintenance_followups',
         status: 'completed',
         itemsChecked: resolutions.length,
-        alertsGenerated: reopened.length,
-        summary: `${reopened.length} reopened work order(s) require follow-up approval/execution.`,
+        alertsGenerated: followUpAlertsCreated,
+        summary: `${reopened.length} reopened work order(s) require follow-up (${followUpAlertsCreated} new alert(s)).`,
         ranAt: now,
       })
     );

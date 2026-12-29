@@ -79,6 +79,8 @@ export interface ExternalIntegrationStatus {
   authenticatedVerified?: boolean;
   lastQueryAt?: string | null;
   lastHttpStatus?: number | null;
+  healthHttpStatus?: number | null;
+  lastChatHttpStatus?: number | null;
 }
 
 export interface EvidenceItem {
@@ -144,6 +146,8 @@ export interface RecommendationRecord {
   approvalStatus: 'pending_review' | 'approved' | 'rejected' | 'revision_requested';
   approvalItemId: string | null;
   draftAction: DraftActionPayload;
+  factoryId?: string | null;
+  ownerUserId?: string | null;
   createdAt: string;
 }
 
@@ -198,6 +202,7 @@ export interface ApprovalItem {
   reviewNotes: string | null;
   reviewedAt: string | null;
   factoryId?: string | null;
+  ownerUserId?: string | null;
   executionResult: {
     executed: boolean;
     mode: 'supabase_write' | 'staged_draft_only' | 'not_executed';
@@ -348,6 +353,7 @@ export interface MonitoringAlert {
   category: 'machine_health' | 'critical_incident' | 'production_drop' | 'overdue_maintenance' | 'overdue_work_order' | 'pending_technician_update' | 'verification_reminder';
   severity: 'info' | 'warning' | 'critical';
   machineId: string | null;
+  factoryId?: string | null;
   title: string;
   details: string;
   status: 'active' | 'resolved';
@@ -396,6 +402,8 @@ export interface ActivityLogEntry {
   title: string;
   details: string;
   relatedId: string | null;
+  factoryId?: string | null;
+  ownerUserId?: string | null;
   severity: 'info' | 'warning' | 'critical' | 'success';
 }
 
@@ -440,7 +448,7 @@ export interface ConversationSession extends ConversationSummary {
 }
 
 export interface FactoryOverviewData {
-  guardianStatus: 'operational' | 'degraded_no_database';
+  guardianStatus: 'operational' | 'degraded_no_database' | 'degraded_no_llm' | 'degraded';
   llmStatus: IntegrationState;
   supabase: SchemaDiscoveryResult;
   rag: ExternalIntegrationStatus;
@@ -491,11 +499,28 @@ export interface FactoryOverviewData {
     detail: string;
   }>;
   persistence?: {
-    backend: 'local_json_file';
+    backend: 'supabase' | 'local_json_file';
+    supabaseTablesReady: boolean;
+    fallbackReason: string | null;
     stateFileExists: boolean;
     stateFileBytes: number;
     ephemeralWarning: boolean;
     supabaseMigrationFile: string;
+    lastSyncAt: string | null;
+    lastSyncError: string | null;
+    tablesVerified?: string[];
+    missingTables?: string[];
+    missingColumns?: Record<string, string[]>;
+    roundTripVerified?: boolean;
+    roundTripCheckedAt?: string | null;
+    roundTripError?: string | null;
+    roundTripTablesPassed?: string[];
+    localMigrationSummary?: {
+      attemptedAt: string | null;
+      migratedCount: number;
+      errorCount: number;
+      lastError: string | null;
+    };
   };
   pendingConfigNotices: string[];
 }

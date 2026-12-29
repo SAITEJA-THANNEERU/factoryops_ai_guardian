@@ -73,7 +73,8 @@ export async function generateGuardianContent(
     const modelName = candidateModels[i];
     const isRetryOnSameModel = i > 0 && candidateModels[i] === candidateModels[i - 1];
     if (isRetryOnSameModel) {
-      await new Promise((resolve) => setTimeout(resolve, 2500));
+      const jitterMs = Math.floor(Math.random() * 600);
+      await new Promise((resolve) => setTimeout(resolve, 2000 + jitterMs));
     }
     const timeoutMs = i === 0 ? 12_000 : 25_000;
 
@@ -106,6 +107,25 @@ export async function generateGuardianContent(
   }
 
   const errMsg = lastError instanceof Error ? lastError.message : 'Gemini request failed';
+  if (
+    errMsg.includes('API_KEY_INVALID') ||
+    errMsg.includes('API key not valid') ||
+    (errMsg.includes('400') && /key/i.test(errMsg))
+  ) {
+    throw new Error(
+      'GEMINI_API_KEY was rejected as invalid by the Gemini API. Update GEMINI_API_KEY in Settings > Secrets.'
+    );
+  }
+  if (errMsg.includes('403') || errMsg.includes('PERMISSION_DENIED')) {
+    throw new Error(
+      'Gemini API access was denied for the configured key (403). Verify key permissions and API enablement.'
+    );
+  }
+  if (errMsg.includes('404') || errMsg.includes('NOT_FOUND')) {
+    throw new Error(
+      `Configured Gemini model (${primaryModel}) was not found (404). Verify model availability for your API key.`
+    );
+  }
   if (errMsg.includes('429') || errMsg.includes('RESOURCE_EXHAUSTED')) {
     throw new Error(
       'Gemini API rate/quota limit temporarily reached. Please wait a few seconds and retry.'
@@ -121,5 +141,5 @@ export async function generateGuardianContent(
       'AI reasoning request timed out while waiting for the model. Please retry.'
     );
   }
-  throw new Error(`Gemini API error: ${errMsg}`);
+  throw new Error('Gemini API request failed due to an upstream error. Check server logs and configuration.');
 }

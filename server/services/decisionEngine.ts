@@ -126,6 +126,8 @@ export async function generatePrioritizedRecommendations(params: {
   investigationId: string;
   userQuery: string;
   targetMachine: string | null;
+  factoryFilter?: string | null;
+  ownerUserId?: string | null;
   synthesis: InvestigationSynthesisOutput;
   schema: SchemaDiscoveryResult;
   limitations: string[];
@@ -134,7 +136,11 @@ export async function generatePrioritizedRecommendations(params: {
   const incidentsTable = params.schema.domainMapping.incidents;
   const maintenanceTable = params.schema.domainMapping.maintenance;
 
-  const factoryCtx = await resolveFactoryContextForMachine(params.targetMachine, params.schema);
+  const factoryCtx = await resolveFactoryContextForMachine(
+    params.targetMachine,
+    params.schema,
+    params.factoryFilter
+  );
 
   const systemInstruction = `You are FactoryOps Guardian's Decision Engine.
 Generate 1 to 3 prioritized, practical operational recommendations based strictly on the investigation synthesis.
@@ -274,6 +280,8 @@ RULES:
         targetTable,
         proposedFields,
       },
+      factoryId: factoryCtx.factoryId ?? params.factoryFilter ?? null,
+      ownerUserId: params.ownerUserId ?? null,
       createdAt: now,
     };
   });

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Check, Lock, LogOut, Plus, RotateCcw, ShieldCheck, X } from 'lucide-react';
+import { Check, Lock, LogOut, Pencil, Plus, RotateCcw, Search, ShieldCheck, X } from 'lucide-react';
 import type { ApprovalItem, ManagerAuthStatus, TechnicianProfile } from '../types/guardian';
 import { guardianApi } from '../services/guardianApi';
 
@@ -21,6 +21,7 @@ export function ApprovalCenterView({
   onRefresh,
 }: ApprovalCenterViewProps) {
   const [filter, setFilter] = useState<'pending' | 'reviewed' | 'all'>('pending');
+  const [searchQuery, setSearchQuery] = useState('');
   const [selectedUserId, setSelectedUserId] = useState('');
   const [operatorName, setOperatorName] = useState('Operations Manager');
   const [passcode, setPasscode] = useState('');
@@ -35,6 +36,14 @@ export function ApprovalCenterView({
   const [dueDateOverrides, setDueDateOverrides] = useState<Record<string, string>>({});
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editMachine, setEditMachine] = useState('');
+  const [editPriority, setEditPriority] = useState<ApprovalItem['priority']>('P2');
+  const [editRisk, setEditRisk] = useState<ApprovalItem['riskLevel']>('medium');
+  const [editSummary, setEditSummary] = useState('');
+  const [editReason, setEditReason] = useState('');
+  const [editStepsText, setEditStepsText] = useState('');
   const isManagerAuthed = authStatus.authenticated && authStatus.role === 'manager';
   const isTechSession = authStatus.authenticated && authStatus.role === 'technician';
 
@@ -50,14 +59,20 @@ export function ApprovalCenterView({
   const [draftStepsText, setDraftStepsText] = useState('');
   const [creatingDraft, setCreatingDraft] = useState(false);
 
+  const normalizedSearch = searchQuery.trim().toLowerCase();
   const filtered = approvals.filter((item) => {
-    if (filter === 'pending') {
-      return item.status === 'pending' || item.status === 'revision_requested';
-    }
-    if (filter === 'reviewed') {
-      return item.status === 'approved' || item.status === 'rejected';
-    }
-    return true;
+    const matchesTab =
+      filter === 'pending'
+        ? item.status === 'pending' || item.status === 'revision_requested'
+        : filter === 'reviewed'
+          ? item.status === 'approved' || item.status === 'rejected'
+          : true;
+    if (!matchesTab) return false;
+    if (!normalizedSearch) return true;
+    return [item.id, item.title, item.targetMachine ?? '', item.summary, item.reason]
+      .join(' ')
+      .toLowerCase()
+      .includes(normalizedSearch);
   });
 
   async function handleAuthSubmit(e: React.FormEvent) {
@@ -103,6 +118,49 @@ export function ApprovalCenterView({
       factoryScope: null,
       authSource: null,
     });
+  }
+
+  function startEditingDraft(item: ApprovalItem) {
+    setActionError(null);
+    setEditingDraftId(item.id);
+    setEditTitle(item.title);
+    setEditMachine(item.targetMachine ?? '');
+    setEditPriority(item.priority);
+    setEditRisk(item.riskLevel);
+    setEditSummary(item.summary);
+    setEditReason(item.reason);
+    setEditStepsText(item.steps.join('\n'));
+  }
+
+  async function handleSaveDraftEdit(e: React.FormEvent, itemId: string) {
+    e.preventDefault();
+    setActionError(null);
+    setActionBusyId(itemId);
+    try {
+      const steps = editStepsText
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      await guardianApi.updateApprovalDraft(
+        itemId,
+        {
+          title: editTitle.trim(),
+          targetMachine: editMachine.trim() || null,
+          priority: editPriority,
+          riskLevel: editRisk,
+          summary: editSummary.trim(),
+          reason: editReason.trim(),
+          steps: steps.length > 0 ? steps : ['Perform inspection and log findings in FactoryOps'],
+        },
+        authToken
+      );
+      setEditingDraftId(null);
+      onRefresh();
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : 'Failed to update draft');
+    } finally {
+      setActionBusyId(null);
+    }
   }
 
   async function handleDecision(id: string, decision: 'approve' | 'reject' | 'revise') {
@@ -213,9 +271,19 @@ export function ApprovalCenterView({
                   Authorized to approve, revise, or reject operational drafts and update resolution
                   verification · Mode:{' '}
                   <span className="font-semibold text-[#059669]">
-                    {authStatus.mode === 'env_passcode'
-                      ? 'Environment Secret (GUARDIAN_APPROVAL_PASSCODE)'
-                      : 'Server-Claimed Passcode (scrypt hash)'}
+                    {authStatus.authSource === 'factoryops_bridge'
+                      ? 'FactoryOps SSO Bridge'
+                      : authStatus.mode === 'env_passcode'
+                        ? 'Environment Secret (GUARDIAN_APPROVAL_PASSCODE)'
+                        : 'Server-Claimed Passcode (scrypt hash)'}
+                  </span>
+                  {' · Scope: '}
+                  <span className="font-semibold text-[#17212B]">
+                    {authStatus.factoryScope === 'GLOBAL' && authStatus.authSource === 'factoryops_bridge'
+                      ? 'Global'
+                      : authStatus.factoryId
+                        ? `Factory ${authStatus.factoryId}`
+                        : 'Single / Unlinked'}
                   </span>
                 </p>
               </div>
@@ -320,28 +388,40 @@ export function ApprovalCenterView({
         )}
       </section>
 
-      {/* Filter Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-1 rounded-lg border border-[#E5EAE8] bg-[#F4F7F6] p-1">
-          {(
-            [
-              { key: 'pending', label: 'Awaiting Review' },
-              { key: 'reviewed', label: 'Reviewed' },
-              { key: 'all', label: 'All Drafts' },
-            ] as const
-          ).map((tab) => (
-            <button
-              key={tab.key}
-              onClick={() => setFilter(tab.key)}
-              className={`rounded-md px-3 py-1.5 text-[12px] font-medium transition-colors whitespace-nowrap shrink-0 ${
-                filter === tab.key
-                  ? 'bg-white text-[#087EAF] shadow-xs'
-                  : 'text-[#64748B] hover:text-[#17212B]'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
+      {/* Filter & Search Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-1 rounded-lg border border-[#E5EAE8] bg-[#F4F7F6] p-1">
+            {(
+              [
+                { key: 'pending', label: 'Awaiting Review' },
+                { key: 'reviewed', label: 'Reviewed' },
+                { key: 'all', label: 'All Drafts' },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.key}
+                onClick={() => setFilter(tab.key)}
+                className={`rounded-md px-3 py-1.5 text-[12px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  filter === tab.key
+                    ? 'bg-white text-[#087EAF] shadow-xs'
+                    : 'text-[#64748B] hover:text-[#17212B]'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#94A3B8]" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search drafts, machine, ID..."
+              className="w-56 rounded-lg border border-[#E5EAE8] bg-white pl-8 pr-3 py-1.5 text-[12px] text-[#17212B] placeholder:text-[#94A3B8] focus:border-[#087EAF] focus:outline-none"
+            />
+          </div>
         </div>
         <span className="font-mono text-[12px] text-[#64748B] tabular-nums">
           {filtered.length} draft{filtered.length === 1 ? '' : 's'}
@@ -612,6 +692,125 @@ export function ApprovalCenterView({
 
                 {isActionable ? (
                   <div className="border-t border-[#E5EAE8] pt-4 space-y-3">
+                    {editingDraftId === item.id ? (
+                      <form
+                        onSubmit={(e) => handleSaveDraftEdit(e, item.id)}
+                        className="rounded-lg border border-[#BAE6FD] bg-[#EAF5FA]/40 p-4 space-y-3"
+                      >
+                        <div className="flex items-center justify-between">
+                          <p className="text-[13px] font-semibold text-[#17212B]">
+                            Edit &amp; Resubmit Draft {item.id}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => setEditingDraftId(null)}
+                            className="text-[12px] text-[#64748B] hover:text-[#17212B]"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+                          <div className="sm:col-span-2">
+                            <label className="block text-[11px] font-medium text-[#475569] mb-1">Title</label>
+                            <input
+                              type="text"
+                              required
+                              minLength={3}
+                              value={editTitle}
+                              onChange={(e) => setEditTitle(e.target.value)}
+                              className="w-full rounded-lg border border-[#E5EAE8] bg-white px-3 py-1.5 text-[12px] text-[#17212B] focus:border-[#087EAF] focus:outline-none"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium text-[#475569] mb-1">Machine</label>
+                            <input
+                              type="text"
+                              value={editMachine}
+                              onChange={(e) => setEditMachine(e.target.value)}
+                              className="w-full rounded-lg border border-[#E5EAE8] bg-white px-3 py-1.5 text-[12px] text-[#17212B] focus:border-[#087EAF] focus:outline-none"
+                            />
+                          </div>
+                          <div className="grid grid-cols-2 gap-2">
+                            <div>
+                              <label className="block text-[11px] font-medium text-[#475569] mb-1">Priority</label>
+                              <select
+                                value={editPriority}
+                                onChange={(e) => setEditPriority(e.target.value as ApprovalItem['priority'])}
+                                className="w-full rounded-lg border border-[#E5EAE8] bg-white px-2 py-1.5 text-[12px]"
+                              >
+                                <option value="P1">P1</option>
+                                <option value="P2">P2</option>
+                                <option value="P3">P3</option>
+                                <option value="P4">P4</option>
+                              </select>
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-medium text-[#475569] mb-1">Risk</label>
+                              <select
+                                value={editRisk}
+                                onChange={(e) => setEditRisk(e.target.value as ApprovalItem['riskLevel'])}
+                                className="w-full rounded-lg border border-[#E5EAE8] bg-white px-2 py-1.5 text-[12px]"
+                              >
+                                <option value="critical">Critical</option>
+                                <option value="high">High</option>
+                                <option value="medium">Medium</option>
+                                <option value="low">Low</option>
+                              </select>
+                            </div>
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          <div>
+                            <label className="block text-[11px] font-medium text-[#475569] mb-1">Summary</label>
+                            <textarea
+                              rows={2}
+                              required
+                              minLength={5}
+                              value={editSummary}
+                              onChange={(e) => setEditSummary(e.target.value)}
+                              className="w-full rounded-lg border border-[#E5EAE8] bg-white px-3 py-1.5 text-[12px] text-[#17212B] focus:border-[#087EAF] focus:outline-none"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium text-[#475569] mb-1">Reason</label>
+                            <textarea
+                              rows={2}
+                              required
+                              minLength={5}
+                              value={editReason}
+                              onChange={(e) => setEditReason(e.target.value)}
+                              className="w-full rounded-lg border border-[#E5EAE8] bg-white px-3 py-1.5 text-[12px] text-[#17212B] focus:border-[#087EAF] focus:outline-none"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-medium text-[#475569] mb-1">Steps (one per line)</label>
+                          <textarea
+                            rows={2}
+                            value={editStepsText}
+                            onChange={(e) => setEditStepsText(e.target.value)}
+                            className="w-full rounded-lg border border-[#E5EAE8] bg-white px-3 py-1.5 text-[12px] text-[#17212B] focus:border-[#087EAF] focus:outline-none"
+                          />
+                        </div>
+                        <div className="flex justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setEditingDraftId(null)}
+                            className="rounded-lg border border-[#E5EAE8] bg-white px-3 py-1.5 text-[12px] font-medium text-[#64748B]"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="submit"
+                            disabled={!isManagerAuthed || busy}
+                            className="rounded-lg bg-[#087EAF] px-3.5 py-1.5 text-[12px] font-medium text-white hover:bg-[#086B96] disabled:opacity-40"
+                          >
+                            {busy ? 'Saving...' : item.status === 'revision_requested' ? 'Save & Resubmit' : 'Save Draft'}
+                          </button>
+                        </div>
+                      </form>
+                    ) : null}
+
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
                       <div>
                         <label className="block text-[11px] font-medium text-[#64748B] mb-1">
@@ -630,11 +829,18 @@ export function ApprovalCenterView({
                           className="w-full rounded-lg border border-[#E5EAE8] bg-[#F4F7F6] px-3 py-2 text-[12px] text-[#17212B] focus:bg-white focus:border-[#087EAF] focus:outline-none"
                         >
                           <option value="">Select real staff / manual</option>
-                          {technicians.map((t) => (
-                            <option key={t.id} value={t.id}>
-                              {t.name} ({t.role})
-                            </option>
-                          ))}
+                          {technicians
+                            .filter((t) => !item.factoryId || !t.factoryId || t.factoryId === item.factoryId)
+                            .sort((a, b) => {
+                              const aTech = a.role.toUpperCase() === 'TECHNICIAN' ? 0 : 1;
+                              const bTech = b.role.toUpperCase() === 'TECHNICIAN' ? 0 : 1;
+                              return aTech - bTech || a.name.localeCompare(b.name);
+                            })
+                            .map((t) => (
+                              <option key={t.id} value={t.id}>
+                                {t.name} ({t.role}{t.factoryId ? ` · ${t.factoryId}` : ''})
+                              </option>
+                            ))}
                         </select>
                       </div>
                       <div>
@@ -689,6 +895,15 @@ export function ApprovalCenterView({
                             : 'Sign in as Manager above to authorize this action.'}
                       </span>
                       <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={!isManagerAuthed || busy}
+                          onClick={() => startEditingDraft(item)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#BAE6FD] bg-[#EAF5FA] px-3 py-2 text-[12px] font-medium text-[#087EAF] hover:bg-[#d8eef7] disabled:opacity-40 transition-colors whitespace-nowrap"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                          {item.status === 'revision_requested' ? 'Revise & Resubmit' : 'Edit Draft'}
+                        </button>
                         <button
                           disabled={!isManagerAuthed || busy}
                           onClick={() => handleDecision(item.id, 'reject')}

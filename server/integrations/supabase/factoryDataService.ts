@@ -359,10 +359,15 @@ export function isCriticalIncidentRow(row: Record<string, unknown>): boolean {
  */
 export async function querySopsFromSupabase(
   queryText: string,
-  schema?: SchemaDiscoveryResult
+  schema?: SchemaDiscoveryResult,
+  factoryFilter?: string | null
 ): Promise<{ available: boolean; tableName: string | null; references: SopReference[]; note: string }> {
   const resolvedSchema = schema ?? (await discoverFactoryOpsSchema());
-  const sopsRes = await queryDomainTable('sops', { limit: 25, schema: resolvedSchema });
+  const sopsRes = await queryDomainTable('sops', {
+    limit: 25,
+    schema: resolvedSchema,
+    factoryFilter,
+  });
   if (!sopsRes.available) {
     return {
       available: false,
@@ -438,7 +443,8 @@ export async function querySopsFromSupabase(
 export async function queryRagDocumentsFromSupabase(
   queryText: string,
   schema?: SchemaDiscoveryResult,
-  topK = 4
+  topK = 4,
+  factoryFilter?: string | null
 ): Promise<{ available: boolean; tableName: string | null; references: SopReference[]; note: string }> {
   const { client } = getServerSupabaseClient();
   if (!client) {
@@ -475,7 +481,12 @@ export async function queryRagDocumentsFromSupabase(
   ).slice(0, 6);
 
   try {
-    let query = client.from('rag_documents').select('id, content, metadata');
+    const hasFactoryCol = ragTable.columns.some((c) => c.name === 'factory_id');
+    let query = client.from('rag_documents').select(hasFactoryCol ? 'id, content, metadata, factory_id' : 'id, content, metadata');
+    const sanitizedFactory = factoryFilter ? sanitizeFilterToken(factoryFilter) : '';
+    if (sanitizedFactory && hasFactoryCol) {
+      query = query.eq('factory_id', sanitizedFactory);
+    }
     if (tokens.length > 0) {
       const orExpr = tokens
         .map((t) => sanitizeFilterToken(t))
@@ -497,11 +508,31 @@ export async function queryRagDocumentsFromSupabase(
       };
     }
 
-    const rows = (data ?? []) as Array<{
+    const rawRows = (data ?? []) as Array<{
       id?: string | number;
       content?: string | null;
       metadata?: Record<string, unknown> | null;
+      factory_id?: string | null;
     }>;
+
+    // If rag_documents lacks a top-level factory_id column, still filter out rows tagged for another factory in metadata
+    const sanitizedFactoryFilter = factoryFilter ? sanitizeFilterToken(factoryFilter) : '';
+    const rows = sanitizedFactoryFilter
+      ? rawRows.filter((row) => {
+          const metaFactory =
+            row.metadata && typeof row.metadata.factory_id === 'string'
+              ? row.metadata.factory_id.trim()
+              : null;
+          if (typeof row.factory_id === 'string' && row.factory_id.trim()) {
+            return row.factory_id.trim() === sanitizedFactoryFilter;
+          }
+          if (metaFactory) {
+            return metaFactory === sanitizedFactoryFilter;
+          }
+          // Shared/global SOP knowledge chunks without factory_id remain readable
+          return true;
+        })
+      : rawRows;
 
     if (rows.length === 0) {
       return {
@@ -572,23 +603,25 @@ export async function queryRagDocumentsFromSupabase(
  */
 export async function resolveFactoryContextForMachine(
   targetMachine: string | null,
-  schema?: SchemaDiscoveryResult
+  schema?: SchemaDiscoveryResult,
+  factoryFilter?: string | null
 ): Promise<{ factoryId: string | null; machineName: string | null; lineId: string | null; lineName: string | null }> {
   const resolvedSchema = schema ?? (await discoverFactoryOpsSchema());
   if (resolvedSchema.status !== 'connected') {
-    return { factoryId: null, machineName: null, lineId: null, lineName: null };
+    return { factoryId: factoryFilter ?? null, machineName: null, lineId: null, lineName: null };
   }
 
   if (targetMachine) {
     const mRes = await queryDomainTable('machines', {
       machineFilter: targetMachine,
+      factoryFilter,
       limit: 1,
       schema: resolvedSchema,
     });
     if (mRes.available && mRes.rows.length > 0) {
       const row = mRes.rows[0];
       return {
-        factoryId: typeof row.factory_id === 'string' ? row.factory_id : null,
+        factoryId: typeof row.factory_id === 'string' ? row.factory_id : factoryFilter ?? null,
         machineName:
           typeof row.machine_name === 'string'
             ? row.machine_name
@@ -599,6 +632,13 @@ export async function resolveFactoryContextForMachine(
         lineName: typeof row.line_name === 'string' ? row.line_name : null,
       };
     }
+    if (factoryFilter) {
+      return { factoryId: factoryFilter, machineName: null, lineId: null, lineName: null };
+    }
+  }
+
+  if (factoryFilter) {
+    return { factoryId: factoryFilter, machineName: null, lineId: null, lineName: null };
   }
 
   const fRes = await queryDomainTable('factories', { limit: 1, schema: resolvedSchema });
@@ -752,7 +792,10 @@ export async function executeApprovedSupabaseInsert(
  * Checks real machine telemetry/status in Supabase for post-maintenance recovery verification.
  * Never assumes a machine is healthy just because a work order was closed.
  */
-export async function verifyMachineRecoveryFromDatabase(targetMachine: string | null): Promise<{
+export async function verifyMachineRecoveryFromDatabase(
+  targetMachine: string | null,
+  factoryFilter?: string | null
+): Promise<{
   verificationStatus:
     | 'verification_pending'
     | 'telemetry_checked_healthy'
@@ -778,6 +821,7 @@ export async function verifyMachineRecoveryFromDatabase(targetMachine: string | 
 
   const machineQuery = await queryDomainTable('machines', {
     machineFilter: targetMachine,
+    factoryFilter,
     limit: 5,
     schema,
   });
@@ -822,7 +866,7 @@ export async function verifyMachineRecoveryFromDatabase(targetMachine: string | 
  * Fetches authorized technician/maintenance staff strictly using a safe column projection
  * from the existing FactoryOps `users` table (NEVER selects password_hash, salt, or email).
  */
-export async function fetchFactoryTechnicians(): Promise<TechnicianProfile[]> {
+export async function fetchFactoryTechnicians(factoryFilter?: string | null): Promise<TechnicianProfile[]> {
   const schema = await discoverFactoryOpsSchema();
   if (schema.status !== 'connected') return [];
   const usersTable = schema.tables.find((t) => t.name === 'users');
@@ -838,7 +882,13 @@ export async function fetchFactoryTechnicians(): Promise<TechnicianProfile[]> {
     );
     if (!safeCols.includes('id') || !safeCols.includes('name')) return [];
 
-    const { data, error } = await client.from('users').select(safeCols.join(',')).limit(100);
+    let query = client.from('users').select(safeCols.join(','));
+    const sanitizedFactory = factoryFilter ? sanitizeFilterToken(factoryFilter) : '';
+    if (sanitizedFactory && validCols.has('factory_id')) {
+      query = query.eq('factory_id', sanitizedFactory);
+    }
+
+    const { data, error } = await query.limit(100);
     if (error || !data) return [];
 
     const rows = data as unknown as Array<Record<string, unknown>>;
@@ -926,7 +976,8 @@ export async function fetchFactoryUserForAuth(userId: string): Promise<Technicia
  * Never fabricates missing telemetry fields — marks `dataAvailable: false` when absent.
  */
 export async function captureMachineTelemetrySnapshot(
-  targetMachine: string | null
+  targetMachine: string | null,
+  factoryFilter?: string | null
 ): Promise<MachineTelemetrySnapshot> {
   const capturedAt = new Date().toISOString();
   if (!targetMachine) {
@@ -964,6 +1015,7 @@ export async function captureMachineTelemetrySnapshot(
 
   const machineQuery = await queryDomainTable('machines', {
     machineFilter: targetMachine,
+    factoryFilter,
     limit: 3,
     schema,
   });
@@ -1076,13 +1128,20 @@ export async function updateOfficialWorkOrderStatus(
   }
 
   try {
-    const { error } = await client
+    const { data, error } = await client
       .from(woTable)
       .update(payload as never)
-      .eq(matchCol, sanitizeFilterToken(workOrderId));
+      .eq(matchCol, sanitizeFilterToken(workOrderId))
+      .select(matchCol);
 
     if (error) {
       return { updated: false, reason: error.message };
+    }
+    if (!Array.isArray(data) || data.length === 0) {
+      return {
+        updated: false,
+        reason: `Work order row '${workOrderId}' was not found in '${woTable}' (0 rows updated).`,
+      };
     }
     return { updated: true };
   } catch (err: unknown) {

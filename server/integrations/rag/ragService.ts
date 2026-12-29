@@ -101,20 +101,42 @@ function buildJwtHeaders(jwtToken: string, includeJson = true): Record<string, s
   return headers;
 }
 
+/**
+ * Joins a relative path onto a configured service base URL while preserving any
+ * deployment path prefix (e.g. https://host/rag + /chat -> https://host/rag/chat).
+ */
+export function joinServiceUrl(baseUrl: URL, relPath: string): string {
+  const basePath = baseUrl.pathname.replace(/\/+$/, '');
+  const cleanRel = relPath.startsWith('/') ? relPath : `/${relPath}`;
+  if (!basePath || basePath === '/') {
+    return new URL(cleanRel, baseUrl.origin).toString();
+  }
+  return new URL(`${basePath}${cleanRel}`, baseUrl.origin).toString();
+}
+
 function resolveCandidateQueryEndpoints(
   rawUrl: string,
   parsedUrl: URL,
   customPath: string | null
 ): string[] {
   const trimmed = rawUrl.replace(/\/+$/, '');
-  if (customPath) {
-    const cleanPath = customPath.startsWith('/') ? customPath : `/${customPath}`;
-    return [new URL(cleanPath, parsedUrl.origin).toString()];
-  }
-  if (/\/(chat|query|ask|search)$/i.test(parsedUrl.pathname)) {
+  if (/\/(chat|query|ask|search)$/i.test(parsedUrl.pathname) && !customPath) {
     return [trimmed];
   }
-  return [new URL('/chat', parsedUrl.origin).toString()];
+  const baseForJoin = /\/(chat|query|ask|search)$/i.test(parsedUrl.pathname)
+    ? new URL(parsedUrl.pathname.replace(/\/(chat|query|ask|search)$/i, '') || '/', parsedUrl.origin)
+    : parsedUrl;
+  if (customPath) {
+    return [joinServiceUrl(baseForJoin, customPath)];
+  }
+  return [joinServiceUrl(baseForJoin, '/chat')];
+}
+
+export function resolveRagBaseUrl(parsedUrl: URL): URL {
+  const stripped = parsedUrl.pathname
+    .replace(/\/+$/, '')
+    .replace(/\/(chat|query|ask|search|health|api\/health|healthz|ping)$/i, '');
+  return new URL(stripped || '/', parsedUrl.origin);
 }
 
 const RAG_REQUIRED_ENV_VARS = [
@@ -175,12 +197,17 @@ export async function checkRagIntegrationStatus(): Promise<ExternalIntegrationSt
     ? 'HS256 JWT signing key configured.'
     : 'RAG_INTERNAL_JWT_SECRET is unset — authenticated /chat queries are disabled until configured.';
 
+  const baseUrl = resolveRagBaseUrl(check.url);
+  const apiKeyUnusedNote = cfg.ragApiKey
+    ? ' Note: RAG_API_KEY is unused by the verified HS256 JWT contract (RAG_INTERNAL_JWT_SECRET is used).'
+    : '';
+
   try {
     const candidatePaths = ['/health', '/api/health', '/healthz', '/ping'];
     let lastStatus = 0;
 
     for (const relPath of candidatePaths) {
-      const healthUrl = new URL(relPath, check.url.origin).toString();
+      const healthUrl = joinServiceUrl(baseUrl, relPath);
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), RAG_HEALTH_TIMEOUT_MS);
       try {
@@ -201,12 +228,11 @@ export async function checkRagIntegrationStatus(): Promise<ExternalIntegrationSt
                 ? 'degraded'
                 : 'healthy';
 
+          // Only report 'connected' when JWT secret is configured and the last /chat call did not fail
           const state: ExternalIntegrationStatus['state'] =
-            !jwtConfigured
+            !jwtConfigured || lastOutcome === 'degraded' || lastOutcome === 'unavailable'
               ? 'error'
-              : lastOutcome === 'unavailable'
-                ? 'error'
-                : 'connected';
+              : 'connected';
 
           return {
             name: 'Existing Advanced RAG Application',
@@ -215,17 +241,19 @@ export async function checkRagIntegrationStatus(): Promise<ExternalIntegrationSt
             authenticatedVerified: authVerified,
             lastQueryAt: ragTelemetry.lastAuthenticatedAt ?? ragTelemetry.lastAttemptAt,
             lastHttpStatus: ragTelemetry.lastHttpStatus ?? resp.status,
+            healthHttpStatus: resp.status,
+            lastChatHttpStatus: ragTelemetry.lastHttpStatus,
             endpointHost: check.host,
             lastCheckedAt: checkedAt,
             message: !jwtConfigured
-              ? `RAG health endpoint (${relPath}) is reachable, but ${jwtNote}`
+              ? `RAG health endpoint (${relPath}) is reachable, but ${jwtNote}${apiKeyUnusedNote}`
               : lastOutcome === 'authenticated'
-                ? `Healthy & authenticated via POST /chat (verified ${ragTelemetry.lastAuthenticatedAt}). ${jwtNote}`
+                ? `Healthy & authenticated via POST /chat (verified ${ragTelemetry.lastAuthenticatedAt}). ${jwtNote}${apiKeyUnusedNote}`
                 : lastOutcome === 'degraded' || lastOutcome === 'unavailable'
-                  ? `Health endpoint (${relPath}) responds, but last authenticated /chat call reported: ${ragTelemetry.lastMessage ?? `HTTP ${ragTelemetry.lastHttpStatus}`}`
-                  : `Health endpoint (${relPath}) responds (HTTP ${resp.status}). ${jwtNote} Run an authenticated Knowledge Agent query to verify POST /chat round-trip.`,
+                  ? `Health endpoint (${relPath}) responds (HTTP ${resp.status}), but last authenticated /chat call reported: ${ragTelemetry.lastMessage ?? `HTTP ${ragTelemetry.lastHttpStatus}`}${apiKeyUnusedNote}`
+                  : `Health endpoint (${relPath}) responds (HTTP ${resp.status}). ${jwtNote} Authenticated POST /chat is not yet verified — run a linked-user Knowledge Agent query to verify.${apiKeyUnusedNote}`,
             diagnosticHint: jwtConfigured
-              ? `Targets POST ${cfg.ragQueryPath || '/chat'} with { session_id, question } and short-lived HS256 JWT (iss=${cfg.ragJwtIssuer}, aud=${cfg.ragJwtAudience}).`
+              ? `Targets POST ${joinServiceUrl(baseUrl, cfg.ragQueryPath || '/chat')} with { session_id, question } and short-lived HS256 JWT (iss=${cfg.ragJwtIssuer}, aud=${cfg.ragJwtAudience}).`
               : 'Set RAG_INTERNAL_JWT_SECRET in server environment variables (never in browser code).',
             requiredEnvVars: RAG_REQUIRED_ENV_VARS,
           };
@@ -737,10 +765,11 @@ export async function clearRagSessionHistory(
   }
 
   const cleanSessionId = normalizeRagSessionId(sessionId);
-  const endpoint = new URL(
-    `/clear-history/${encodeURIComponent(cleanSessionId)}`,
-    check.url.origin
-  ).toString();
+  const baseUrl = resolveRagBaseUrl(check.url);
+  const endpoint = joinServiceUrl(
+    baseUrl,
+    `/clear-history/${encodeURIComponent(cleanSessionId)}`
+  );
   const timeoutMs =
     typeof options.timeoutMs === 'number' && options.timeoutMs > 0
       ? Math.min(options.timeoutMs, 30_000)

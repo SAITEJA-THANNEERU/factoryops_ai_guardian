@@ -29,6 +29,7 @@ export interface KnowledgeAgentOutput {
 export async function runKnowledgeAgent(params: {
   query: string;
   targetMachine: string | null;
+  factoryFilter?: string | null;
   sessionId?: string | null;
   schema?: SchemaDiscoveryResult;
   ragIdentity?: RagIdentityContext | null;
@@ -64,8 +65,8 @@ export async function runKnowledgeAgent(params: {
 
   const searchText = `${params.query} ${params.targetMachine ?? ''}`;
   const [dbSops, dbRagDocs] = await Promise.all([
-    querySopsFromSupabase(searchText, params.schema),
-    queryRagDocumentsFromSupabase(searchText, params.schema, 3),
+    querySopsFromSupabase(searchText, params.schema, params.factoryFilter),
+    queryRagDocumentsFromSupabase(searchText, params.schema, 3, params.factoryFilter),
   ]);
 
   const combinedRefs: SopReference[] = [];

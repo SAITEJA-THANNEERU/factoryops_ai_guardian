@@ -45,7 +45,7 @@ export async function buildFactoryOverview(
   ]);
 
   const investigations = getInvestigations(factoryFilter);
-  const recommendations = getRecommendations();
+  const recommendations = getRecommendations(factoryFilter);
   const approvals = getApprovalItems(factoryFilter);
   const resolutions = getResolutionRecords(factoryFilter);
   const persistence = getPersistenceStatus();
@@ -67,7 +67,7 @@ export async function buildFactoryOverview(
       queryDomainTable('incidents', { limit: 200, factoryFilter, schema }),
       queryDomainTable('production', { limit: 250, factoryFilter, schema }),
       queryDomainTable('spare_parts', { limit: 100, factoryFilter, schema }),
-      queryDomainTable('sops', { limit: 50, schema }),
+      queryDomainTable('sops', { limit: 50, factoryFilter, schema }),
       queryDomainTable('quality_defects', { limit: 50, factoryFilter, schema }),
     ]);
 
@@ -318,15 +318,30 @@ export async function buildFactoryOverview(
       'MONITORING_ENABLED is false — periodic database polling is paused until enabled manually in Resolution Tracking or via environment variable.'
     );
   }
+  if (!isGeminiConfigured()) {
+    pendingConfigNotices.push(
+      'GEMINI_API_KEY is not configured — Master Guardian AI reasoning, intent routing, and recommendation synthesis are unavailable until set in Settings > Secrets.'
+    );
+  }
   if (persistence.ephemeralWarning) {
     pendingConfigNotices.push(
       `Guardian workflow state uses local JSON storage without a mounted persistent disk. Attach a Render disk or apply ${persistence.supabaseMigrationFile}.`
     );
   }
 
+  const geminiReady = isGeminiConfigured();
+  const guardianStatus: FactoryOverviewData['guardianStatus'] =
+    !dbConnected && !geminiReady
+      ? 'degraded'
+      : !dbConnected
+        ? 'degraded_no_database'
+        : !geminiReady
+          ? 'degraded_no_llm'
+          : 'operational';
+
   return {
-    guardianStatus: dbConnected ? 'operational' : 'degraded_no_database',
-    llmStatus: isGeminiConfigured() ? 'connected' : 'not_configured',
+    guardianStatus,
+    llmStatus: geminiReady ? 'connected' : 'not_configured',
     supabase: schema,
     rag,
     ml,

@@ -45,6 +45,7 @@ function toNum(v: unknown): number {
 export async function runMaintenanceAgent(params: {
   query: string;
   targetMachine: string | null;
+  factoryFilter?: string | null;
   schema: SchemaDiscoveryResult;
 }): Promise<MaintenanceAgentOutput> {
   const start = Date.now();
@@ -55,21 +56,25 @@ export async function runMaintenanceAgent(params: {
   const [machinesRes, maintRes, woRes, partsRes, mlRes] = await Promise.all([
     queryDomainTable('machines', {
       machineFilter: params.targetMachine,
+      factoryFilter: params.factoryFilter,
       limit: 50,
       schema: params.schema,
     }),
     queryDomainTable('maintenance', {
       machineFilter: params.targetMachine,
+      factoryFilter: params.factoryFilter,
       limit: 60,
       schema: params.schema,
     }),
     queryDomainTable('work_orders', {
       machineFilter: params.targetMachine,
+      factoryFilter: params.factoryFilter,
       limit: 60,
       schema: params.schema,
     }),
     queryDomainTable('spare_parts', {
       machineFilter: null,
+      factoryFilter: params.factoryFilter,
       limit: 30,
       schema: params.schema,
     }),

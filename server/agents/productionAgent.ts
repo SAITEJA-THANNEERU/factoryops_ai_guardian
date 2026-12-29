@@ -48,6 +48,7 @@ function toNum(v: unknown): number | null {
 export async function runProductionAgent(params: {
   query: string;
   targetMachine: string | null;
+  factoryFilter?: string | null;
   schema: SchemaDiscoveryResult;
 }): Promise<ProductionAgentOutput> {
   const start = Date.now();
@@ -58,6 +59,7 @@ export async function runProductionAgent(params: {
   const [prodRes, mlRes] = await Promise.all([
     queryDomainTable('production', {
       machineFilter: params.targetMachine,
+      factoryFilter: params.factoryFilter,
       limit: 180,
       schema: params.schema,
     }),

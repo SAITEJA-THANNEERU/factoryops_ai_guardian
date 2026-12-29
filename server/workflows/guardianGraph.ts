@@ -37,7 +37,10 @@ export interface GuardianConversationContext {
   conversationSummary: string;
   recentTurns: Array<{ role: 'user' | 'guardian'; content: string }>;
   lastInvestigation: InvestigationRecord | null;
-  /** Server-derived identity from authenticated Guardian session ONLY — never from client body */
+  /** Server-derived scope from authenticated Guardian session ONLY — never from client body */
+  factoryFilter?: string | null;
+  ownerUserId?: string | null;
+  actorName?: string | null;
   ragIdentity?: RagIdentityContext | null;
 }
 
@@ -254,6 +257,8 @@ Rules:
       title: 'Requested clarification on ambiguous query',
       details: parsed.clarificationQuestion,
       relatedId: state.investigationId,
+      factoryId: ctx?.factoryFilter ?? null,
+      ownerUserId: ctx?.ownerUserId ?? null,
       severity: 'info',
     });
 
@@ -290,9 +295,12 @@ Rules:
   if (parsed.activateKnowledge) requiredAgents.push('knowledge');
 
   const lastInv = ctx?.lastInvestigation ?? null;
+  const sameFactoryAsContext =
+    !ctx?.factoryFilter || (lastInv?.factoryId ?? null) === ctx.factoryFilter;
   const canReuse =
     Boolean(parsed.reuseLastInvestigation) &&
     Boolean(lastInv) &&
+    sameFactoryAsContext &&
     (lastInv?.affectedMachine ?? null) === targetMachine;
 
   let reusedContextFromId: string | null = null;
@@ -353,6 +361,8 @@ Rules:
       timeWindowDays ? ` · Window: ${timeWindowDays}d` : ''
     }`,
     relatedId: state.investigationId,
+    factoryId: ctx?.factoryFilter ?? null,
+    ownerUserId: ctx?.ownerUserId ?? null,
     severity: 'info',
   });
 
@@ -390,6 +400,7 @@ async function maintenanceAgentNode(
   const out = await runMaintenanceAgent({
     query: state.userQuery,
     targetMachine: state.targetMachine,
+    factoryFilter: state.conversationContext?.factoryFilter ?? null,
     schema,
   });
   return {
@@ -409,6 +420,7 @@ async function incidentAgentNode(
   const out = await runIncidentAgent({
     query: state.userQuery,
     targetMachine: state.targetMachine,
+    factoryFilter: state.conversationContext?.factoryFilter ?? null,
     schema,
   });
   return {
@@ -427,6 +439,7 @@ async function productionAgentNode(
   const out = await runProductionAgent({
     query: state.userQuery,
     targetMachine: state.targetMachine,
+    factoryFilter: state.conversationContext?.factoryFilter ?? null,
     schema,
   });
   return {
@@ -446,6 +459,7 @@ async function knowledgeAgentNode(
   const out = await runKnowledgeAgent({
     query: state.userQuery,
     targetMachine: state.targetMachine,
+    factoryFilter: state.conversationContext?.factoryFilter ?? null,
     sessionId: state.conversationContext?.conversationId ?? state.investigationId,
     schema,
     ragIdentity: state.conversationContext?.ragIdentity ?? null,
@@ -557,6 +571,8 @@ async function investigationEngineNode(
     missingData: synthesis.missingData,
     conversationId: ctx?.conversationId ?? null,
     timeWindowDays: state.timeWindowDays,
+    factoryId: ctx?.factoryFilter ?? null,
+    ownerUserId: ctx?.ownerUserId ?? null,
     priority: synthesis.priority,
     riskLevel: synthesis.riskLevel,
     agentsInvolved,
@@ -594,6 +610,8 @@ async function decisionEngineNode(
     investigationId: state.investigationId,
     userQuery: state.userQuery,
     targetMachine: state.targetMachine,
+    factoryFilter: state.conversationContext?.factoryFilter ?? null,
+    ownerUserId: state.conversationContext?.ownerUserId ?? null,
     synthesis: state.synthesis,
     schema,
     limitations: state.limitations,
@@ -643,6 +661,8 @@ async function humanApprovalLayerNode(
       reviewedBy: null,
       reviewNotes: null,
       reviewedAt: null,
+      factoryId: rec.factoryId ?? state.conversationContext?.factoryFilter ?? null,
+      ownerUserId: rec.ownerUserId ?? state.conversationContext?.ownerUserId ?? null,
       executionResult: null,
       createdAt: now,
     };
@@ -666,8 +686,14 @@ async function humanApprovalLayerNode(
 
   let savedInvestigation = state.investigation;
   if (savedInvestigation) {
+    const derivedFactoryId =
+      savedInvestigation.factoryId ??
+      stagedApprovals.find((a) => a.factoryId)?.factoryId ??
+      state.conversationContext?.factoryFilter ??
+      null;
     savedInvestigation = {
       ...savedInvestigation,
+      factoryId: derivedFactoryId,
       status: stagedApprovals.length > 0 ? 'awaiting_approval' : 'open',
       executionTrace: [...state.executionTrace, step],
       updatedAt: now,
@@ -683,6 +709,8 @@ async function humanApprovalLayerNode(
     title: `Investigation ${state.investigationId} completed`,
     details: `${savedInvestigation?.problemDescription ?? state.userQuery} · ${stagedApprovals.length} draft action(s) queued for manager review.`,
     relatedId: state.investigationId,
+    factoryId: savedInvestigation?.factoryId ?? state.conversationContext?.factoryFilter ?? null,
+    ownerUserId: state.conversationContext?.ownerUserId ?? null,
     severity:
       savedInvestigation?.riskLevel === 'critical'
         ? 'critical'
@@ -753,10 +781,12 @@ export async function runGuardianOrchestration(
 
   appendActivity({
     category: 'guardian_query',
-    actor: 'Operations User',
+    actor: conversationContext?.actorName ?? 'Operations User',
     title: 'Submitted operational query to Guardian',
     details: userQuery,
     relatedId: investigationId,
+    factoryId: conversationContext?.factoryFilter ?? null,
+    ownerUserId: conversationContext?.ownerUserId ?? null,
     severity: 'info',
   });
 

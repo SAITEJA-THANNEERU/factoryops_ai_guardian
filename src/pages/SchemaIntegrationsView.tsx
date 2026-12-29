@@ -45,6 +45,7 @@ export function SchemaIntegrationsView({
 
   const { supabase, rag, ml, persistence } = overview;
   const isManagerAuthed = Boolean(authStatus?.authenticated && authStatus.role === 'manager');
+  const canProbeRag = isManagerAuthed && Boolean(authStatus?.userId);
 
   async function handleProbeRag() {
     setProbingRag(true);
@@ -62,13 +63,22 @@ export function SchemaIntegrationsView({
     }
   }
 
-  const ragStageLabel = rag.healthStage
-    ? rag.healthStage.charAt(0).toUpperCase() + rag.healthStage.slice(1)
-    : rag.state === 'connected'
-      ? 'Healthy'
-      : rag.state === 'error'
-        ? 'Degraded'
-        : 'Unavailable';
+  const ragStageLabel =
+    rag.healthStage === 'authenticated'
+      ? 'Authenticated'
+      : rag.healthStage === 'healthy'
+        ? 'Healthy · /chat unverified'
+        : rag.healthStage === 'degraded'
+          ? 'Degraded'
+          : rag.healthStage === 'unavailable'
+            ? 'Unavailable'
+            : rag.healthStage
+              ? rag.healthStage.charAt(0).toUpperCase() + rag.healthStage.slice(1)
+              : rag.state === 'connected'
+                ? 'Healthy · /chat unverified'
+                : rag.state === 'error'
+                  ? 'Degraded'
+                  : 'Unavailable';
 
   return (
     <div className="space-y-6">
@@ -264,17 +274,28 @@ export function SchemaIntegrationsView({
             <h2 className="text-[15px] font-semibold text-[#17212B]">{rag.name}</h2>
             <span
               className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
-                rag.healthStage === 'authenticated' || rag.healthStage === 'healthy'
+                rag.healthStage === 'authenticated'
                   ? 'border-[#A7F3D0] bg-[#ECFDF5] text-[#059669]'
-                  : rag.healthStage === 'degraded' || rag.healthStage === 'unavailable'
-                    ? 'border-[#FECDD3] bg-[#FFF1F2] text-[#E11D48]'
-                    : 'border-[#FDE68A] bg-[#FFFBEB] text-[#B45309]'
+                  : rag.healthStage === 'healthy'
+                    ? 'border-[#BAE6FD] bg-[#EAF5FA] text-[#087EAF]'
+                    : rag.healthStage === 'degraded'
+                      ? 'border-[#FDE68A] bg-[#FFFBEB] text-[#B45309]'
+                      : rag.healthStage === 'unavailable'
+                        ? 'border-[#FECDD3] bg-[#FFF1F2] text-[#E11D48]'
+                        : 'border-[#FDE68A] bg-[#FFFBEB] text-[#B45309]'
               }`}
             >
               {ragStageLabel}
             </span>
           </div>
           <p className="text-[13px] leading-relaxed text-[#475569]">{rag.message}</p>
+          {(rag.healthHttpStatus !== undefined || rag.lastChatHttpStatus !== undefined) && (
+            <div className="flex flex-wrap gap-3 text-[11px] font-mono text-[#64748B]">
+              <span>/health HTTP: {rag.healthHttpStatus ?? '—'}</span>
+              <span>/chat HTTP: {rag.lastChatHttpStatus ?? 'not probed'}</span>
+              <span>Authenticated verified: {rag.authenticatedVerified ? 'Yes' : 'No'}</span>
+            </div>
+          )}
           {rag.diagnosticHint && (
             <p className="text-[12px] leading-relaxed text-[#78350F] rounded-lg border border-[#FDE68A] bg-[#FFFBEB]/60 p-3">
               {rag.diagnosticHint}
@@ -283,17 +304,21 @@ export function SchemaIntegrationsView({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={!isManagerAuthed || probingRag}
+              disabled={!canProbeRag || probingRag}
               onClick={handleProbeRag}
               className="rounded-lg border border-[#BAE6FD] bg-[#EAF5FA] px-3 py-1.5 text-[12px] font-medium text-[#087EAF] hover:bg-[#d8eef7] disabled:opacity-40 transition-colors whitespace-nowrap"
             >
               {probingRag ? 'Probing /chat...' : 'Verify Authenticated /chat'}
             </button>
-            {!isManagerAuthed && (
+            {!isManagerAuthed ? (
               <span className="text-[11px] text-[#64748B]">
                 Sign in as a linked Manager in Approval Center to run live /chat verification.
               </span>
-            )}
+            ) : !authStatus?.userId ? (
+              <span className="text-[11px] text-[#B45309]">
+                Unlinked passcode session — select a FactoryOps user profile when signing in to mint a RAG JWT.
+              </span>
+            ) : null}
           </div>
           {probeResult && (
             <p className="text-[12px] rounded-lg border border-[#E5EAE8] bg-[#F8FAFC] px-3 py-2 text-[#17212B]">
@@ -395,25 +420,48 @@ Response:
             </h2>
             <span
               className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
-                persistence.ephemeralWarning
-                  ? 'border-[#FDE68A] bg-[#FFFBEB] text-[#B45309]'
-                  : 'border-[#BAE6FD] bg-[#EAF5FA] text-[#087EAF]'
+                persistence.backend === 'supabase' && persistence.supabaseTablesReady
+                  ? 'border-[#A7F3D0] bg-[#ECFDF5] text-[#059669]'
+                  : persistence.ephemeralWarning
+                    ? 'border-[#FDE68A] bg-[#FFFBEB] text-[#B45309]'
+                    : 'border-[#BAE6FD] bg-[#EAF5FA] text-[#087EAF]'
               }`}
             >
-              {persistence.ephemeralWarning ? 'Ephemeral Storage' : 'Local JSON Store'}
+              {persistence.backend === 'supabase' && persistence.supabaseTablesReady
+                ? 'Supabase Persistent'
+                : persistence.ephemeralWarning
+                  ? 'Local JSON Fallback (Ephemeral)'
+                  : 'Local JSON Store'}
             </span>
           </div>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 text-[12px] text-[#475569]">
-            <p>
-              <strong className="text-[#17212B]">State Storage:</strong>{' '}
-              <span className="font-mono">data/guardian-state.json</span> (
-              {persistence.stateFileExists
-                ? `${persistence.stateFileBytes.toLocaleString()} bytes`
-                : 'initialized on first write'}
-              ). Review and apply{' '}
-              <span className="font-mono text-[#087EAF]">{persistence.supabaseMigrationFile}</span>{' '}
-              when ready to store Guardian state in dedicated Supabase tables.
-            </p>
+            <div className="space-y-1">
+              <p>
+                <strong className="text-[#17212B]">Active Backend:</strong>{' '}
+                <span className="font-mono">{persistence.backend}</span>{' '}
+                ({persistence.supabaseTablesReady ? 'Guardian tables ready' : 'Guardian tables not applied yet'})
+              </p>
+              <p>
+                <strong className="text-[#17212B]">Local Mirror:</strong>{' '}
+                <span className="font-mono">data/guardian-state.json</span> (
+                {persistence.stateFileExists
+                  ? `${persistence.stateFileBytes.toLocaleString()} bytes`
+                  : 'initialized on first write'}
+                ). Migration:{' '}
+                <span className="font-mono text-[#087EAF]">{persistence.supabaseMigrationFile}</span>.
+              </p>
+              {persistence.fallbackReason && (
+                <p className="text-[#B45309]">Fallback reason: {persistence.fallbackReason}</p>
+              )}
+              {persistence.lastSyncError && (
+                <p className="text-[#E11D48]">Last sync error: {persistence.lastSyncError}</p>
+              )}
+              {persistence.lastSyncAt && (
+                <p className="text-[#64748B]">
+                  Last Supabase sync: {new Date(persistence.lastSyncAt).toLocaleString()}
+                </p>
+              )}
+            </div>
             <p>
               <strong className="text-[#17212B]">FactoryOps SSO Bridge:</strong>{' '}
               {authStatus?.bridgeConfigured

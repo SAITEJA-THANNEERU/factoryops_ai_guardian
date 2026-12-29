@@ -18,10 +18,12 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import type { Dispatch, SetStateAction } from 'react';
 import type {
   ConversationSession,
   ConversationSummary,
   GuardianChatMessage,
+  ManagerAuthStatus,
 } from '../types/guardian';
 import { guardianApi } from '../services/guardianApi';
 import { useVoiceAgent } from '../hooks/useVoiceAgent';
@@ -32,6 +34,7 @@ interface GuardianChatProps {
   messages: GuardianChatMessage[];
   machines?: Array<{ id: string; name: string }>;
   mlConfigured?: boolean;
+  authStatus?: ManagerAuthStatus;
   authToken?: string | null;
   pendingMachineContext?: string | null;
   pendingPrompt?: string | null;
@@ -39,7 +42,7 @@ interface GuardianChatProps {
   onSelectConversation: (conversationId: string) => void;
   onNewConversation: () => void;
   onDeleteConversation: (conversationId: string) => void;
-  onMessagesChange: (messages: GuardianChatMessage[]) => void;
+  onMessagesChange: Dispatch<SetStateAction<GuardianChatMessage[]>>;
   onAfterRun: (updatedConversation: ConversationSession) => void;
   onNavigate: (tab: string) => void;
 }
@@ -59,6 +62,7 @@ export function GuardianChat({
   messages,
   machines = [],
   mlConfigured = false,
+  authStatus,
   authToken = null,
   pendingMachineContext,
   pendingPrompt,
@@ -77,12 +81,24 @@ export function GuardianChat({
   const [lastFailedQuery, setLastFailedQuery] = useState<string | null>(null);
   const [expandedTraceIds, setExpandedTraceIds] = useState<Record<string, boolean>>({});
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const activeConvIdRef = useRef<string | null>(activeConversation?.id ?? null);
+  const isAuthenticated = Boolean(authStatus?.authenticated && authToken);
 
   const voice = useVoiceAgent({
     onFinalTranscript: (transcript) => {
       setInput((prev) => (prev.trim() ? `${prev.trim()} ${transcript}` : transcript));
     },
   });
+
+  useEffect(() => {
+    const nextId = activeConversation?.id ?? null;
+    if (activeConvIdRef.current !== nextId) {
+      activeConvIdRef.current = nextId;
+      voice.stopSpeaking();
+      voice.stopListening();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeConversation?.id]);
 
   useEffect(() => {
     if (pendingMachineContext !== undefined && pendingMachineContext !== null) {
@@ -115,6 +131,10 @@ export function GuardianChat({
   async function handleSubmit(promptText?: string) {
     const rawQuery = (promptText ?? input).trim();
     if (!rawQuery || sending) return;
+    if (!isAuthenticated) {
+      setError('Sign in as a Manager or Technician before sending queries to Guardian.');
+      return;
+    }
 
     voice.stopListening();
     voice.stopSpeaking();
@@ -130,28 +150,37 @@ export function GuardianChat({
     setLastFailedQuery(null);
     if (!promptText) setInput('');
 
+    const requestConvId = activeConversation?.id ?? null;
+    const tempId = `TEMP-${Date.now()}`;
     const optimisticUser: GuardianChatMessage = {
-      id: `TEMP-${Date.now()}`,
+      id: tempId,
       role: 'user',
       content: query,
       timestamp: new Date().toISOString(),
     };
-    onMessagesChange([...messages, optimisticUser]);
+    onMessagesChange((prev) => [...prev, optimisticUser]);
 
     try {
       const res = await guardianApi.sendChatMessage(
         query,
-        activeConversation?.id ?? null,
+        requestConvId,
         authToken
       );
-      onMessagesChange([...messages, res.userMessage, res.guardianMessage]);
+      if (activeConvIdRef.current === requestConvId || !requestConvId) {
+        activeConvIdRef.current = res.conversation.id;
+        onMessagesChange((prev) => [
+          ...prev.filter((m) => m.id !== tempId),
+          res.userMessage,
+          res.guardianMessage,
+        ]);
+      }
       setExpandedTraceIds((prev) => ({ ...prev, [res.guardianMessage.id]: true }));
       if (voice.autoSpeak && voice.ttsSupported) {
         voice.speakText(res.guardianMessage.id, res.guardianMessage.content);
       }
       onAfterRun(res.conversation);
     } catch (err: unknown) {
-      onMessagesChange(messages);
+      onMessagesChange((prev) => prev.filter((m) => m.id !== tempId));
       setError(err instanceof Error ? err.message : 'Guardian query failed');
       setLastFailedQuery(rawQuery);
     } finally {
@@ -268,6 +297,35 @@ export function GuardianChat({
           )}
         </div>
       </div>
+
+      {/* Sign-in Prompt when unauthenticated (POST /chat requires verified session) */}
+      {!isAuthenticated && (
+        <div className="border-b border-[#FDE68A] bg-[#FFFBEB] px-5 py-3 flex flex-wrap items-center justify-between gap-3 text-[12px] text-[#78350F] shrink-0">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 text-[#D97706] shrink-0" />
+            <span>
+              Guardian Chat requires a signed-in FactoryOps session so queries stay scoped to your
+              authorized factory.
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => onNavigate('approvals')}
+              className="rounded-lg bg-[#087EAF] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#086B96] transition-colors whitespace-nowrap"
+            >
+              Manager Sign-In
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('technician')}
+              className="rounded-lg border border-[#FDE68A] bg-white px-3 py-1.5 text-[11px] font-semibold text-[#B45309] hover:bg-[#FEF3C7] transition-colors whitespace-nowrap"
+            >
+              Technician Sign-In
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Retained Conversation Context Strip */}
       {activeConversation &&

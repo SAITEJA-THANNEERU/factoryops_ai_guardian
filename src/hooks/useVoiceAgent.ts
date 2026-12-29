@@ -79,7 +79,21 @@ export function useVoiceAgent(options: UseVoiceAgentOptions = {}) {
   const [interimText, setInterimText] = useState('');
   const [voiceError, setVoiceError] = useState<string | null>(null);
 
-  const [autoSpeak, setAutoSpeak] = useState(false);
+  const [autoSpeak, setAutoSpeakState] = useState<boolean>(() => {
+    try {
+      return typeof window !== 'undefined' && window.localStorage.getItem('guardian.autoSpeak') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const setAutoSpeak = useCallback((value: boolean) => {
+    setAutoSpeakState(value);
+    try {
+      window.localStorage.setItem('guardian.autoSpeak', value ? 'true' : 'false');
+    } catch {
+      // ignore storage quota or privacy-mode errors
+    }
+  }, []);
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
   const [isPaused, setIsPaused] = useState(false);
 
@@ -114,6 +128,10 @@ export function useVoiceAgent(options: UseVoiceAgentOptions = {}) {
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) {
       setVoiceError('Voice input is not supported in this browser. Try Chrome, Edge, or Safari.');
+      return;
+    }
+    if (typeof window !== 'undefined' && !window.isSecureContext) {
+      setVoiceError('Microphone input requires a secure HTTPS connection.');
       return;
     }
 
@@ -166,7 +184,9 @@ export function useVoiceAgent(options: UseVoiceAgentOptions = {}) {
     rec.onerror = (event) => {
       const code = event?.error || 'unknown';
       if (code === 'not-allowed' || code === 'service-not-allowed') {
-        setVoiceError('Microphone access was denied. Allow microphone permission in your browser settings.');
+        setVoiceError(
+          'Microphone access was denied. Allow microphone permission in your browser (and if embedded, open in a dedicated tab).'
+        );
       } else if (code === 'no-speech') {
         setVoiceError('No speech detected. Tap the microphone and speak clearly.');
       } else if (code === 'audio-capture') {

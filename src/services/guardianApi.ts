@@ -161,6 +161,27 @@ export const guardianApi = {
     });
   },
 
+  updateApprovalDraft(
+    approvalId: string,
+    payload: {
+      title?: string;
+      summary?: string;
+      reason?: string;
+      steps?: string[];
+      priority?: ApprovalItem['priority'];
+      riskLevel?: ApprovalItem['riskLevel'];
+      targetMachine?: string | null;
+      suggestedAssignee?: string | null;
+    },
+    token: string | null
+  ): Promise<ApprovalItem> {
+    return apiRequest(`/api/guardian/approvals/${encodeURIComponent(approvalId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+      token,
+    });
+  },
+
   decideApproval(
     approvalId: string,
     payload: {
@@ -293,6 +314,13 @@ export const guardianApi = {
 
   getMonitoringStatus(token?: string | null): Promise<{
     config: MonitoringConfig;
+    health?: {
+      lastMonitoringError?: string | null;
+      lastSchedulerError?: string | null;
+      lastSuccessfulRunAt?: string | null;
+      consecutiveFailures?: number;
+      lastError?: string | null;
+    };
     alerts: MonitoringAlert[];
     scheduledJobs: ScheduledJobRecord[];
   }> {

@@ -5,6 +5,8 @@ import { getEnvConfig, logStartupConfigSummary } from './server/core/config.ts';
 import { getApprovalAuthMode, getTechnicianAuthMode } from './server/core/auth.ts';
 import { guardianRouter } from './server/api/guardianRoutes.ts';
 import { applyMonitoringTimers, stopMonitoringTimers } from './server/services/monitoringService.ts';
+import { getPersistenceStatus, hydrateStoreFromSupabase } from './server/services/guardianStore.ts';
+import { verifySupabaseRoundTrip } from './server/services/guardianRepository.ts';
 
 const STARTED_AT_MS = Date.now();
 
@@ -72,6 +74,11 @@ async function startServer() {
         monitoringIntervalMinutes: cfg.monitoringIntervalMinutes,
         schedulerIntervalMinutes: cfg.schedulerIntervalMinutes,
         corsAllowlistCount: cfg.allowedOrigins.length,
+        persistenceBackend: getPersistenceStatus().backend,
+        supabaseTablesReady: getPersistenceStatus().supabaseTablesReady,
+        guardianTablesConnected: getPersistenceStatus().tablesVerified.length,
+        persistenceRoundTripVerified: getPersistenceStatus().roundTripVerified,
+        localRecordsMigrated: getPersistenceStatus().localMigrationSummary.migratedCount,
       },
       timestamp: new Date().toISOString(),
     });
@@ -117,6 +124,32 @@ async function startServer() {
 
   const server = app.listen(cfg.port, '0.0.0.0', () => {
     console.log(`[FactoryOps Guardian] Server listening on http://0.0.0.0:${cfg.port} (mode: ${isProd ? 'production' : 'development'})`);
+    void hydrateStoreFromSupabase()
+      .then(async () => {
+        const p = getPersistenceStatus();
+        console.log(
+          `[FactoryOps Guardian] Persistence backend: ${p.backend}${
+            p.supabaseTablesReady
+              ? ` (${p.tablesVerified.length}/11 Guardian tables & columns verified)`
+              : ` (${p.fallbackReason ?? 'local fallback'})`
+          }`
+        );
+        if (!isProd && p.supabaseTablesReady) {
+          const rt = await verifySupabaseRoundTrip();
+          if (rt.ok) {
+            console.log(
+              `[FactoryOps Guardian] Supabase round-trip verified (${rt.passedTables.length} checks passed, sentinel rows cleaned up).`
+            );
+          } else {
+            console.error(
+              `[FactoryOps Guardian] Supabase round-trip FAILED: ${rt.error ?? 'unknown error'}`
+            );
+          }
+        }
+      })
+      .catch((err) => {
+        console.error('[FactoryOps Guardian] Persistence hydration error:', err instanceof Error ? err.message : err);
+      });
     applyMonitoringTimers();
   });
 

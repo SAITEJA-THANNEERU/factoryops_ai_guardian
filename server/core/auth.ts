@@ -96,10 +96,11 @@ function pruneExpiredSessions(): void {
   }
 }
 
-export function getClientRateKey(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  const raw = Array.isArray(fwd) ? fwd[0] : typeof fwd === 'string' ? fwd.split(',')[0] : req.ip;
-  return (raw ?? 'unknown').trim() || 'unknown';
+export function getClientRateKey(req: Request, bucket?: string): string {
+  // Rely on Express req.ip (configured with trust proxy = 1) rather than raw x-forwarded-for headers
+  const raw = req.ip || req.socket?.remoteAddress || 'unknown';
+  const ip = (raw ?? 'unknown').trim() || 'unknown';
+  return bucket ? `${bucket}:${ip}` : ip;
 }
 
 export function isLoginRateLimited(clientKey: string): { limited: boolean; retryAfterSeconds: number } {
@@ -174,6 +175,9 @@ export function claimFirstRunPasscode(
   if (!claimedManagerSetter) {
     throw new Error('Credential storage is not initialized.');
   }
+  if (ragScope && (ragScope.ragRole === 'SUPER_ADMIN' || ragScope.factoryScope === 'GLOBAL')) {
+    throw new Error('SUPER_ADMIN global scope cannot be claimed via passcode setup. Use FactoryOps SSO bridge.');
+  }
   const cleanName = operatorName.trim() || 'Plant Operations Manager';
   const salt = crypto.randomBytes(16).toString('hex');
   const hash = hashPasscode(passcode, salt);
@@ -198,6 +202,9 @@ export function claimFirstRunTechnicianPasscode(
   }
   if (!claimedTechSetter) {
     throw new Error('Technician credential storage is not initialized.');
+  }
+  if (ragScope && (ragScope.ragRole === 'SUPER_ADMIN' || ragScope.factoryScope === 'GLOBAL')) {
+    throw new Error('SUPER_ADMIN global scope cannot be claimed via technician passcode setup.');
   }
   const cleanName = operatorName.trim() || 'Maintenance Technician';
   const salt = crypto.randomBytes(16).toString('hex');
@@ -251,11 +258,23 @@ export function createVerifiedPasscodeSession(
     operatorName.trim() ||
     claimedName ||
     (role === 'manager' ? 'Operations Manager' : 'Maintenance Technician');
+  const safeScope: ServerRagScope | undefined = ragScope
+    ? {
+        ragRole:
+          ragScope.ragRole === 'SUPER_ADMIN'
+            ? role === 'manager'
+              ? 'MANAGER_SUPERVISOR'
+              : 'TECHNICIAN'
+            : ragScope.ragRole,
+        factoryId: ragScope.factoryId,
+        factoryScope: 'SINGLE_FACTORY',
+      }
+    : undefined;
   return createSession(
     role,
     cleanName,
     userId?.trim() || null,
-    ragScope,
+    safeScope,
     isEnv ? 'passcode' : 'claimed_passcode'
   );
 }
@@ -483,12 +502,35 @@ export interface AuthenticatedRequest extends Request {
   authSession?: SessionRecord;
 }
 
+export function hasVerifiedGlobalScope(session: SessionRecord | null | undefined): boolean {
+  if (!session) return false;
+  return (
+    session.authSource === 'factoryops_bridge' &&
+    session.factoryScope === 'GLOBAL' &&
+    session.ragRole === 'SUPER_ADMIN'
+  );
+}
+
 export function getFactoryFilter(session: SessionRecord | null | undefined): string | null {
   if (!session) return null;
-  if (session.factoryScope === 'GLOBAL' && session.ragRole === 'SUPER_ADMIN') {
+  if (hasVerifiedGlobalScope(session)) {
     return null;
   }
   return session.factoryId ?? null;
+}
+
+export function requireSessionFactoryAccess(
+  session: SessionRecord | null | undefined,
+  resourceFactoryId: string | null | undefined
+): boolean {
+  if (!session) return false;
+  if (hasVerifiedGlobalScope(session)) return true;
+  if (!session.factoryId) {
+    // Passcode-only unlinked manager without an assigned factory cannot bypass scoping on factory-owned resources
+    return !resourceFactoryId;
+  }
+  if (!resourceFactoryId) return false;
+  return session.factoryId === resourceFactoryId;
 }
 
 export function canApproveOperations(session: SessionRecord | null | undefined): boolean {
@@ -560,7 +602,7 @@ export function requireTechnicianOrManagerAuth(
   const session = getSessionFromRequest(req);
   if (!session) {
     res.status(401).json({
-      error: 'Technician or Manager sign-in required to update work-order execution status.',
+      error: 'Technician or Manager sign-in required to access this Guardian action.',
       technicianAuthMode: getTechnicianAuthMode(),
       managerAuthMode: getApprovalAuthMode(),
     });

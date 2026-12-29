@@ -1,7 +1,7 @@
 {
   "name": "FactoryOps Guardian",
   "description": "Master AI Agent and LangGraph orchestration platform for Smart Factory Operations, connecting to the existing FactoryOps Supabase database, Advanced RAG, and predictive maintenance services.",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["microphone"],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
   ]

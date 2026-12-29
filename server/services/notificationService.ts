@@ -121,6 +121,7 @@ export async function dispatchNotification(params: {
         : `Notification failed for ${params.recipientName}: ${params.title}`,
     details: `${params.message}${supabaseSynced ? ' (Synced to Supabase notifications)' : failureReason ? ` (${failureReason})` : ''}`,
     relatedId: params.relatedWorkOrderId ?? params.relatedResolutionId ?? record.id,
+    factoryId: params.factoryId ?? null,
     severity: status === 'delivered' ? 'info' : 'warning',
   });
 
@@ -154,9 +155,11 @@ export async function retryNotification(notificationId: string): Promise<Notific
     targetPath: existing.recipientRole === 'technician' ? '/technician' : '/approvals',
   });
 
-  existing.status = 'delivered';
+  existing.status = syncRes.synced ? 'delivered' : 'failed';
   existing.supabaseSynced = syncRes.synced;
-  existing.failureReason = syncRes.synced ? null : syncRes.reason ?? null;
+  existing.failureReason = syncRes.synced
+    ? null
+    : syncRes.reason ?? 'External Supabase notification sync failed.';
   saveNotification(existing);
 
   appendActivity({
@@ -165,9 +168,10 @@ export async function retryNotification(notificationId: string): Promise<Notific
     title: `Retried notification ${existing.id} (${existing.status})`,
     details: syncRes.synced
       ? 'Successfully synced to FactoryOps Supabase notifications table.'
-      : `Delivered in-app (${syncRes.reason || 'Supabase sync skipped'}).`,
+      : `Retry failed to sync externally (${existing.failureReason}).`,
     relatedId: existing.relatedResolutionId ?? existing.id,
-    severity: 'info',
+    factoryId: existing.factoryId ?? null,
+    severity: syncRes.synced ? 'info' : 'warning',
   });
 
   return existing;
