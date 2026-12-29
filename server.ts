@@ -1,7 +1,7 @@
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
-import { getEnvConfig, logStartupConfigSummary } from './server/core/config.ts';
+import { getAuthEnforcementMode, getEnvConfig, logStartupConfigSummary } from './server/core/config.ts';
 import { getApprovalAuthMode, getTechnicianAuthMode } from './server/core/auth.ts';
 import { guardianRouter } from './server/api/guardianRoutes.ts';
 import { applyMonitoringTimers, stopMonitoringTimers } from './server/services/monitoringService.ts';
@@ -49,6 +49,8 @@ async function startServer() {
 
   // Liveness & publishing readiness health endpoint (booleans/modes only, never exposes secrets)
   app.get('/api/health', (_req, res) => {
+    const liveCfg = getEnvConfig();
+    const persistence = getPersistenceStatus();
     res.json({
       status: 'ok',
       service: 'factoryops-guardian',
@@ -56,29 +58,31 @@ async function startServer() {
       nodeVersion: process.version,
       uptimeSeconds: Math.floor((Date.now() - STARTED_AT_MS) / 1000),
       readiness: {
-        geminiConfigured: Boolean(cfg.geminiApiKey),
+        geminiConfigured: Boolean(liveCfg.geminiApiKey),
         supabaseConfigured: Boolean(
-          cfg.supabaseUrl && (cfg.supabaseServiceRoleKey || cfg.supabaseAnonKey)
+          liveCfg.supabaseUrl && (liveCfg.supabaseServiceRoleKey || liveCfg.supabaseAnonKey)
         ),
-        schemaMapConfigured: Boolean(cfg.schemaMapRaw),
-        ragEndpointConfigured: Boolean(cfg.ragApiUrl),
-        ragQueryPathConfigured: Boolean(cfg.ragQueryPath),
-        ragJwtSecretConfigured: Boolean(cfg.ragInternalJwtSecret),
-        mlEndpointConfigured: Boolean(cfg.mlApiUrl),
-        bridgeConfigured: Boolean(cfg.factoryOpsBridgeJwtSecret),
-        requireAuth: cfg.requireAuth,
-        renderDiskMounted: cfg.renderDiskMounted,
+        schemaMapConfigured: Boolean(liveCfg.schemaMapRaw),
+        ragEndpointConfigured: Boolean(liveCfg.ragApiUrl),
+        ragQueryPathConfigured: Boolean(liveCfg.ragQueryPath),
+        ragJwtSecretConfigured: Boolean(liveCfg.ragInternalJwtSecret),
+        mlEndpointConfigured: Boolean(liveCfg.mlApiUrl),
+        bridgeConfigured: Boolean(liveCfg.factoryOpsBridgeJwtSecret),
+        nodeEnv: liveCfg.nodeEnv,
+        requireAuth: liveCfg.requireAuth,
+        authEnforcementMode: getAuthEnforcementMode(),
+        renderDiskMounted: liveCfg.renderDiskMounted,
         approvalAuthMode: getApprovalAuthMode(),
         technicianAuthMode: getTechnicianAuthMode(),
-        monitoringEnabled: cfg.monitoringEnabled,
-        monitoringIntervalMinutes: cfg.monitoringIntervalMinutes,
-        schedulerIntervalMinutes: cfg.schedulerIntervalMinutes,
-        corsAllowlistCount: cfg.allowedOrigins.length,
-        persistenceBackend: getPersistenceStatus().backend,
-        supabaseTablesReady: getPersistenceStatus().supabaseTablesReady,
-        guardianTablesConnected: getPersistenceStatus().tablesVerified.length,
-        persistenceRoundTripVerified: getPersistenceStatus().roundTripVerified,
-        localRecordsMigrated: getPersistenceStatus().localMigrationSummary.migratedCount,
+        monitoringEnabled: liveCfg.monitoringEnabled,
+        monitoringIntervalMinutes: liveCfg.monitoringIntervalMinutes,
+        schedulerIntervalMinutes: liveCfg.schedulerIntervalMinutes,
+        corsAllowlistCount: liveCfg.allowedOrigins.length,
+        persistenceBackend: persistence.backend,
+        supabaseTablesReady: persistence.supabaseTablesReady,
+        guardianTablesConnected: persistence.tablesVerified.length,
+        persistenceRoundTripVerified: persistence.roundTripVerified,
+        localRecordsMigrated: persistence.localMigrationSummary.migratedCount,
       },
       timestamp: new Date().toISOString(),
     });

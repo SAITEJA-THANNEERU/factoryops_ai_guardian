@@ -11,12 +11,24 @@ import {
   requireSessionFactoryAccess,
   revokeSession,
 } from '../server/core/auth.ts';
+import {
+  getAuthEnforcementMode,
+  getEnvConfig,
+  isAuthRequired,
+  parseBooleanEnv,
+} from '../server/core/config.ts';
 import { generateGuardianContent, isGeminiConfigured } from '../server/core/geminiClient.ts';
 import { guardianRouter } from '../server/api/guardianRoutes.ts';
 import {
   joinServiceUrl,
   resolveRagBaseUrl,
 } from '../server/integrations/rag/ragService.ts';
+import {
+  discoverFactoryOpsSchema,
+  inferDomainRole,
+  isInternalGuardianTable,
+  parseManualSchemaMap,
+} from '../server/integrations/supabase/schemaDiscovery.ts';
 import {
   getPersistenceStatus,
   matchesFactoryScope,
@@ -348,5 +360,211 @@ test('getPersistenceStatus reports honest backend and fallback state', () => {
   assert.equal(typeof status.supabaseMigrationFile, 'string');
   if (!status.supabaseTablesReady) {
     assert.equal(status.backend, 'local_json_file');
+  }
+});
+
+test('parseBooleanEnv and isAuthRequired trim whitespace, strip matching quotes, and read dynamically', async () => {
+  assert.equal(parseBooleanEnv('true'), true);
+  assert.equal(parseBooleanEnv('  TRUE  '), true);
+  assert.equal(parseBooleanEnv(' "true" '), true);
+  assert.equal(parseBooleanEnv(" 'True' "), true);
+  assert.equal(parseBooleanEnv('false'), false);
+  assert.equal(parseBooleanEnv('  false  '), false);
+  assert.equal(parseBooleanEnv(''), false);
+  assert.equal(parseBooleanEnv('   '), false);
+  assert.equal(parseBooleanEnv(undefined), false);
+  assert.equal(parseBooleanEnv('yes'), false);
+  assert.equal(parseBooleanEnv('1'), false);
+  assert.equal(parseBooleanEnv('"true'), false);
+
+  const prev = process.env.GUARDIAN_REQUIRE_AUTH;
+  const { server, baseUrl } = await startTestServer();
+  try {
+    process.env.GUARDIAN_REQUIRE_AUTH = '  "TRUE"  ';
+    assert.equal(isAuthRequired(), true);
+    const unauthOverview = await fetch(`${baseUrl}/api/guardian/overview`);
+    assert.equal(unauthOverview.status, 401);
+
+    process.env.GUARDIAN_REQUIRE_AUTH = ' false ';
+    assert.equal(isAuthRequired(), false);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prev === undefined) {
+      delete process.env.GUARDIAN_REQUIRE_AUTH;
+    } else {
+      process.env.GUARDIAN_REQUIRE_AUTH = prev;
+    }
+  }
+});
+
+test('schema discovery excludes guardian_* tables across helper, role inference, manual override, and OpenAPI discovery', async () => {
+  assert.equal(isInternalGuardianTable('guardian_monitoring_alerts'), true);
+  assert.equal(isInternalGuardianTable('GUARDIAN_ACTIVITIES'), true);
+  assert.equal(isInternalGuardianTable('incidents'), false);
+  assert.equal(isInternalGuardianTable('machines'), false);
+
+  // inferDomainRole never assigns operational roles to guardian_* tables
+  assert.equal(inferDomainRole('guardian_monitoring_alerts'), null);
+  assert.equal(inferDomainRole('guardian_approvals'), null);
+  assert.equal(inferDomainRole('guardian_conversations'), null);
+  assert.equal(inferDomainRole('incidents'), 'incidents');
+  assert.equal(inferDomainRole('machines'), 'machines');
+  assert.equal(inferDomainRole('production_records'), 'production');
+  assert.equal(inferDomainRole('maintenance_records'), 'maintenance');
+  assert.equal(inferDomainRole('work_orders'), 'work_orders');
+
+  // parseManualSchemaMap rejects guardian_* overrides while keeping valid operational tables
+  const parsedMap = parseManualSchemaMap(
+    JSON.stringify({
+      incidents: 'guardian_monitoring_alerts',
+      maintenance: 'GUARDIAN_RESOLUTIONS',
+      machines: 'machines',
+      production: 'production_records',
+    })
+  );
+  assert.equal(parsedMap.incidents, undefined);
+  assert.equal(parsedMap.maintenance, undefined);
+  assert.equal(parsedMap.machines, 'machines');
+  assert.equal(parsedMap.production, 'production_records');
+
+  // discoverFactoryOpsSchema excludes guardian_* even when returned before 'incidents' alphabetically
+  const prevUrl = process.env.SUPABASE_URL;
+  const prevKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const prevMap = process.env.FACTORYOPS_SCHEMA_MAP;
+  const prevFetch = globalThis.fetch;
+
+  process.env.SUPABASE_URL = 'https://example-project.supabase.co';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-service-role-key';
+  process.env.FACTORYOPS_SCHEMA_MAP = JSON.stringify({
+    incidents: 'guardian_monitoring_alerts',
+  });
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.endsWith('/rest/v1/')) {
+      return new Response(
+        JSON.stringify({
+          definitions: {
+            guardian_activities: { properties: { id: { type: 'string' } } },
+            guardian_monitoring_alerts: { properties: { id: { type: 'string' } } },
+            guardian_resolutions: { properties: { id: { type: 'string' } } },
+            incidents: { properties: { id: { type: 'string' } } },
+            machines: { properties: { id: { type: 'string' } } },
+            maintenance_records: { properties: { id: { type: 'string' } } },
+            production_records: { properties: { id: { type: 'string' } } },
+            work_orders: { properties: { id: { type: 'string' } } },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(JSON.stringify([]), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json', 'Content-Range': '0-0/0' },
+    });
+  }) as typeof fetch;
+
+  try {
+    const schema = await discoverFactoryOpsSchema(true);
+    assert.equal(schema.status, 'connected');
+    assert.equal(
+      schema.tables.some((t) => t.name.toLowerCase().startsWith('guardian_')),
+      false
+    );
+    assert.equal(schema.domainMapping.incidents, 'incidents');
+    assert.equal(schema.domainMapping.machines, 'machines');
+    assert.equal(schema.domainMapping.production, 'production_records');
+    assert.equal(schema.domainMapping.maintenance, 'maintenance_records');
+    assert.equal(schema.domainMapping.work_orders, 'work_orders');
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = prevKey;
+    if (prevMap === undefined) delete process.env.FACTORYOPS_SCHEMA_MAP;
+    else process.env.FACTORYOPS_SCHEMA_MAP = prevMap;
+  }
+});
+
+test('production unconditionally enforces auth while development respects GUARDIAN_REQUIRE_AUTH', async () => {
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevRequireAuth = process.env.GUARDIAN_REQUIRE_AUTH;
+  const { server, baseUrl } = await startTestServer();
+  try {
+    // Production with explicit true
+    process.env.NODE_ENV = 'production';
+    process.env.GUARDIAN_REQUIRE_AUTH = 'true';
+    assert.equal(isAuthRequired(), true);
+    assert.equal(getEnvConfig().requireAuth, true);
+    assert.equal(getAuthEnforcementMode(), 'production_enforced');
+
+    // Production with explicit false -> STILL enforced
+    process.env.GUARDIAN_REQUIRE_AUTH = 'false';
+    assert.equal(isAuthRequired(), true);
+    assert.equal(getEnvConfig().requireAuth, true);
+    assert.equal(getAuthEnforcementMode(), 'production_enforced');
+
+    // Production with variable missing -> STILL enforced
+    delete process.env.GUARDIAN_REQUIRE_AUTH;
+    assert.equal(isAuthRequired(), true);
+    assert.equal(getEnvConfig().requireAuth, true);
+
+    // Production with empty or invalid value -> STILL enforced
+    process.env.GUARDIAN_REQUIRE_AUTH = '   ';
+    assert.equal(isAuthRequired(), true);
+    process.env.GUARDIAN_REQUIRE_AUTH = 'invalid_flag';
+    assert.equal(isAuthRequired(), true);
+
+    // Case-insensitive NODE_ENV=PRODUCTION with whitespace
+    process.env.NODE_ENV = '  PRODUCTION  ';
+    process.env.GUARDIAN_REQUIRE_AUTH = 'false';
+    assert.equal(isAuthRequired(), true);
+
+    // Unauthenticated requests to protected read & mutation endpoints return HTTP 401 in production even when GUARDIAN_REQUIRE_AUTH=false
+    process.env.NODE_ENV = 'production';
+    process.env.GUARDIAN_REQUIRE_AUTH = 'false';
+    const protectedEndpoints: Array<{ method: string; path: string; body?: Record<string, unknown> }> = [
+      { method: 'GET', path: '/api/guardian/overview' },
+      { method: 'GET', path: '/api/guardian/conversations' },
+      { method: 'GET', path: '/api/guardian/investigations' },
+      { method: 'GET', path: '/api/guardian/recommendations' },
+      { method: 'GET', path: '/api/guardian/approvals' },
+      { method: 'GET', path: '/api/guardian/resolutions' },
+      { method: 'POST', path: '/api/guardian/chat', body: { message: 'status' } },
+      { method: 'POST', path: '/api/guardian/conversations', body: { title: 'Unauth' } },
+      { method: 'POST', path: '/api/guardian/approvals/APR-NONE/decision', body: { decision: 'approve' } },
+    ];
+    for (const ep of protectedEndpoints) {
+      const resp = await fetch(`${baseUrl}${ep.path}`, {
+        method: ep.method,
+        headers: { 'Content-Type': 'application/json' },
+        body: ep.body ? JSON.stringify(ep.body) : undefined,
+      });
+      assert.equal(
+        resp.status,
+        401,
+        `Production ${ep.method} ${ep.path} must return 401 even when GUARDIAN_REQUIRE_AUTH=false`
+      );
+    }
+
+    // Development with false -> disabled as configured
+    process.env.NODE_ENV = 'development';
+    process.env.GUARDIAN_REQUIRE_AUTH = 'false';
+    assert.equal(isAuthRequired(), false);
+    assert.equal(getEnvConfig().requireAuth, false);
+    assert.equal(getAuthEnforcementMode(), 'env_disabled');
+
+    // Development with true -> enabled as configured
+    process.env.GUARDIAN_REQUIRE_AUTH = 'true';
+    assert.equal(isAuthRequired(), true);
+    assert.equal(getEnvConfig().requireAuth, true);
+    assert.equal(getAuthEnforcementMode(), 'env_enabled');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    if (prevRequireAuth === undefined) delete process.env.GUARDIAN_REQUIRE_AUTH;
+    else process.env.GUARDIAN_REQUIRE_AUTH = prevRequireAuth;
   }
 });

@@ -92,7 +92,14 @@ export function getServerSupabaseClient(): {
   return { client: cachedClient, accessMode };
 }
 
-function inferDomainRole(tableName: string): DomainRole | null {
+export function isInternalGuardianTable(tableName: string): boolean {
+  return tableName.trim().toLowerCase().startsWith('guardian_');
+}
+
+export function inferDomainRole(tableName: string): DomainRole | null {
+  if (isInternalGuardianTable(tableName)) {
+    return null;
+  }
   for (const [role, patterns] of Object.entries(DOMAIN_PATTERNS) as Array<[DomainRole, RegExp[]]>) {
     if (patterns.some((rx) => rx.test(tableName))) {
       return role;
@@ -101,7 +108,7 @@ function inferDomainRole(tableName: string): DomainRole | null {
   return null;
 }
 
-function parseManualSchemaMap(raw: string | null): Partial<DomainTableMapping> {
+export function parseManualSchemaMap(raw: string | null): Partial<DomainTableMapping> {
   if (!raw) return {};
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
@@ -120,8 +127,14 @@ function parseManualSchemaMap(raw: string | null): Partial<DomainTableMapping> {
     ];
     for (const role of validRoles) {
       const val = parsed[role];
-      if (typeof val === 'string' && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(val.trim())) {
-        result[role] = val.trim();
+      if (typeof val === 'string') {
+        const trimmed = val.trim();
+        if (
+          /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(trimmed) &&
+          !isInternalGuardianTable(trimmed)
+        ) {
+          result[role] = trimmed;
+        }
       }
     }
     return result;
@@ -220,7 +233,9 @@ export async function discoverFactoryOpsSchema(forceRefresh = false): Promise<Sc
 
     const doc = (await resp.json()) as PostgrestOpenApiDoc;
     const definitions = doc.definitions ?? {};
-    const tableNames = Object.keys(definitions).sort();
+    const tableNames = Object.keys(definitions)
+      .filter((name) => !isInternalGuardianTable(name))
+      .sort();
     const manualOverrides = parseManualSchemaMap(cfg.schemaMapRaw);
     const domainMapping = emptyMapping();
 

@@ -52,6 +52,44 @@ function cleanPositiveInt(value: string | undefined, fallback: number, min = 1, 
   return Math.min(Math.floor(n), max);
 }
 
+/**
+ * Safely parses a boolean environment flag.
+ * Trims surrounding whitespace, strips matching surrounding quotes, and compares case-insensitively.
+ * Only an explicit "true" enables the flag; empty, malformed, or other values evaluate to false.
+ */
+export function parseBooleanEnv(value: string | undefined): boolean {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  const unquoted =
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+      ? trimmed.slice(1, -1).trim()
+      : trimmed;
+  return unquoted.toLowerCase() === 'true';
+}
+
+/**
+ * Returns the effective authentication enforcement policy dynamically from process.env.
+ * In production (NODE_ENV === 'production'), authentication is unconditionally required
+ * and cannot be disabled by missing, empty, false, or invalid GUARDIAN_REQUIRE_AUTH values.
+ */
+export function getAuthEnforcementMode(): 'production_enforced' | 'env_enabled' | 'env_disabled' {
+  if ((process.env.NODE_ENV?.trim().toLowerCase() || 'development') === 'production') {
+    return 'production_enforced';
+  }
+  return parseBooleanEnv(process.env.GUARDIAN_REQUIRE_AUTH) ? 'env_enabled' : 'env_disabled';
+}
+
+/**
+ * Reads the effective GUARDIAN_REQUIRE_AUTH policy dynamically from process.env on every call.
+ * Always returns true when NODE_ENV === 'production'.
+ */
+export function isAuthRequired(): boolean {
+  return getAuthEnforcementMode() !== 'env_disabled';
+}
+
 function parseAllowedOrigins(raw: string | undefined): string[] {
   if (!raw) return [];
   const origins = new Set<string>();
@@ -93,7 +131,7 @@ export function getEnvConfig(): GuardianEnvConfig {
     factoryOpsBridgeJwtSecret: cleanEnv(process.env.FACTORYOPS_BRIDGE_JWT_SECRET),
     factoryOpsBridgeIssuer: cleanEnv(process.env.FACTORYOPS_BRIDGE_ISSUER) ?? 'factoryops-app',
     factoryOpsBridgeAudience: cleanEnv(process.env.FACTORYOPS_BRIDGE_AUDIENCE) ?? 'factoryops-guardian',
-    requireAuth: String(process.env.GUARDIAN_REQUIRE_AUTH || '').toLowerCase() === 'true',
+    requireAuth: isAuthRequired(),
     renderDiskMounted: String(process.env.RENDER_DISK_MOUNTED || '').toLowerCase() === 'true',
     allowedOrigins: parseAllowedOrigins(process.env.ALLOWED_ORIGINS),
     monitoringEnabled: String(process.env.MONITORING_ENABLED || '').toLowerCase() === 'true',
