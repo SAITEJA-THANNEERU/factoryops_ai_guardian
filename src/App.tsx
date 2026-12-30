@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Activity,
   Bell,
   CheckSquare,
   ClipboardCheck,
   Database,
   History,
-  LayoutDashboard,
+  LayoutGrid,
   Lightbulb,
   LogOut,
   Menu,
@@ -57,8 +56,8 @@ type TabKey =
   | 'activity'
   | 'schema';
 
-const NAV_ITEMS: Array<{ key: TabKey; label: string; icon: typeof LayoutDashboard }> = [
-  { key: 'overview', label: 'Overview', icon: LayoutDashboard },
+const NAV_ITEMS: Array<{ key: TabKey; label: string; icon: typeof LayoutGrid }> = [
+  { key: 'overview', label: 'Overview', icon: LayoutGrid },
   { key: 'chat', label: 'Guardian Chat', icon: MessageSquare },
   { key: 'investigations', label: 'Investigations', icon: SearchCode },
   { key: 'recommendations', label: 'Recommendations', icon: Lightbulb },
@@ -428,45 +427,83 @@ export default function App() {
   const hasSupabaseSops = Boolean(overview?.supabase.domainMapping.sops);
   const bellCount = unreadNotifCount;
 
+  const formatRoleLabel = (ragRole?: string | null, role?: 'manager' | 'technician' | null): string => {
+    switch (ragRole) {
+      case 'SUPER_ADMIN':
+        return 'Super Admin';
+      case 'ADMIN':
+        return 'Admin';
+      case 'MANAGER_SUPERVISOR':
+        return 'Manager/Supervisor';
+      case 'PRODUCTION_PLANNER':
+        return 'Production Planner';
+      case 'TECHNICIAN':
+        return 'Technician';
+      default:
+        return role === 'technician' ? 'Technician' : 'Manager';
+    }
+  };
+
+  const signedInSummary = authStatus.authenticated
+    ? `Signed in as ${authStatus.operatorName || 'Operator'} (${formatRoleLabel(authStatus.ragRole, authStatus.role)})`
+    : 'Guest Operator · Sign in for Approvals';
+
   return (
     <div className="min-h-screen bg-[#FAFCF9] text-[#17212B] flex flex-col">
-      {/* Top Two-Row FactoryOps Ecosystem Chrome */}
-      <header className="sticky top-0 z-30 bg-white border-b border-[#E5EAE8]">
-        {/* Row 1: Brand, Search, Status & Controls */}
-        <div className="mx-auto flex h-16 max-w-[1600px] items-center justify-between gap-4 px-4 sm:px-6">
-          {/* Left: Mobile Menu + Brand Wordmark + Context Badge */}
-          <div className="flex items-center gap-3 min-w-0 shrink-0">
-            <button
-              onClick={() => setMobileNavOpen(true)}
-              aria-label="Open navigation"
-              className="lg:hidden inline-flex h-9 w-9 items-center justify-center rounded-lg border border-[#E5EAE8] bg-white text-[#64748B] hover:bg-[#F4F7F6] hover:text-[#17212B] transition-colors"
-            >
-              <Menu className="h-5 w-5" />
-            </button>
+      {/* Unified Two-Row FactoryOps Guardian Header & Module Navigation Card */}
+      <header className="sticky top-0 z-30 mx-auto w-full max-w-[1600px] px-3 sm:px-6 pt-3 pb-1">
+        <div className="rounded-2xl border border-[#C6E2F0] bg-white shadow-[0_6px_22px_-8px_rgba(8,126,175,0.16),0_2px_6px_-2px_rgba(15,23,42,0.05)]">
+          {/* Row 1 — Guardian Header */}
+          <div className="flex min-h-[72px] items-center justify-between gap-2.5 sm:gap-3 rounded-t-2xl bg-gradient-to-r from-[#E6F4FB] via-[#F4FAFD] to-[#E8F5FC] px-3 sm:px-5 py-2.5">
+            {/* Left: Mobile Menu + Shield Branding + Signed-In User + Master AI Agent Layer */}
+            <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 shrink-0">
+              <button
+                onClick={() => setMobileNavOpen(true)}
+                aria-label="Open navigation"
+                className="lg:hidden inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[#CBE0EC] bg-white text-[#475569] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#F8FAFC] hover:text-[#0F172A] transition-colors shrink-0"
+              >
+                <Menu className="h-5 w-5" />
+              </button>
 
-            <button
-              onClick={() => handleNavigate('overview')}
-              className="flex items-center gap-2.5 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-[#087EAF] rounded-lg"
-            >
-              <span className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-[#087EAF] text-white shadow-xs shrink-0">
-                <Shield className="h-5 w-5 stroke-[2]" />
-              </span>
-              <span className="flex items-baseline gap-1.5 whitespace-nowrap">
-                <span className="text-[17px] font-bold tracking-tight text-[#17212B]">
-                  FactoryOps
-                </span>
-                <span className="text-[13px] font-semibold text-[#087EAF]">Guardian</span>
-              </span>
-            </button>
+              <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+                <button
+                  onClick={() => handleNavigate('overview')}
+                  aria-label="FactoryOps Guardian Home"
+                  className="inline-flex h-11 w-11 items-center justify-center rounded-xl bg-gradient-to-b from-[#0A8BC0] to-[#06709C] text-white shadow-[0_3px_10px_-2px_rgba(8,126,175,0.45)] hover:from-[#087EAF] hover:to-[#055F85] transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[#087EAF] shrink-0"
+                >
+                  <Shield className="h-5 w-5 stroke-[2]" />
+                </button>
+                <div className="min-w-0 leading-tight">
+                  <button
+                    onClick={() => handleNavigate('overview')}
+                    className="flex items-baseline gap-1.5 whitespace-nowrap text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-[#087EAF] rounded"
+                  >
+                    <span className="text-[17px] sm:text-[18px] font-bold tracking-tight text-[#0F172A]">
+                      FactoryOps
+                    </span>
+                    <span className="text-[17px] sm:text-[18px] font-bold tracking-tight text-[#087EAF]">
+                      Guardian
+                    </span>
+                  </button>
+                  <button
+                    onClick={() => handleNavigate(authStatus.role === 'technician' ? 'technician' : 'approvals')}
+                    title={signedInSummary}
+                    className="block max-w-[190px] sm:max-w-[260px] truncate text-left text-[11.5px] sm:text-[12px] font-medium text-[#475569] hover:text-[#087EAF] transition-colors mt-0.5"
+                  >
+                    {signedInSummary}
+                  </button>
+                </div>
+              </div>
 
-            <div className="hidden xl:flex items-center gap-2.5 border-l border-[#E5EAE8] pl-3 ml-1">
-              <div className="leading-tight">
-                <p className="text-[12px] font-semibold text-[#17212B] whitespace-nowrap">
+              <span className="hidden xl:block h-9 w-px bg-[#CBE0EC] mx-1 shrink-0" aria-hidden="true" />
+
+              <div className="hidden xl:flex flex-col leading-tight shrink-0">
+                <p className="text-[13px] font-semibold text-[#0F172A] whitespace-nowrap">
                   Master AI Agent Layer
                 </p>
-                <p className="text-[11px] text-[#64748B] flex items-center gap-1.5 whitespace-nowrap">
+                <p className="text-[12px] font-medium text-[#475569] flex items-center gap-1.5 whitespace-nowrap mt-0.5">
                   <span
-                    className={`inline-block h-1.5 w-1.5 rounded-full ${
+                    className={`inline-block h-2 w-2 rounded-full shrink-0 ${
                       dbConnected ? 'bg-[#10B981]' : 'bg-[#F59E0B]'
                     }`}
                   />
@@ -476,274 +513,226 @@ export default function App() {
                 </p>
               </div>
             </div>
-          </div>
 
-          {/* Center: Clean Search Input matching FactoryOps header */}
-          <form
-            onSubmit={handleGlobalSearchSubmit}
-            className="hidden md:flex flex-1 max-w-md mx-2"
-          >
-            <div className="relative w-full">
-              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#94A3B8]" />
-              <input
-                type="text"
-                value={globalSearch}
-                onChange={(e) => setGlobalSearch(e.target.value)}
-                placeholder="Ask Guardian about machines, work orders, incidents..."
-                className="w-full rounded-lg border border-[#E5EAE8] bg-[#F4F7F6] pl-9 pr-14 py-2 text-[13px] text-[#17212B] placeholder:text-[#94A3B8] focus:bg-white focus:border-[#087EAF] focus:outline-none focus:ring-2 focus:ring-[#087EAF]/15 transition-colors"
-              />
-              <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 rounded border border-[#E5EAE8] bg-white px-1.5 py-0.5 text-[10px] font-medium text-[#94A3B8]">
-                Enter
-              </span>
-            </div>
-          </form>
-
-          {/* Right: Live Status Indicators, Notification Center Bell, Sync & Ask Guardian */}
-          <div className="flex items-center gap-2 shrink-0">
-            <div
-              className={`hidden sm:inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium whitespace-nowrap ${
-                dbConnected
-                  ? 'border-[#A7F3D0] bg-[#ECFDF5] text-[#059669]'
-                  : 'border-[#FDE68A] bg-[#FFFBEB] text-[#B45309]'
-              }`}
+            {/* Center: Guardian Search Field */}
+            <form
+              onSubmit={handleGlobalSearchSubmit}
+              className="hidden md:flex flex-1 min-w-[180px] max-w-[360px] mx-1"
             >
-              <Database className="h-3.5 w-3.5" />
-              {dbConnected ? 'Live Supabase' : 'DB Pending'}
-            </div>
-
-            <div
-              className={`hidden 2xl:inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium whitespace-nowrap ${
-                ragExternalVerified
-                  ? 'border-[#A7F3D0] bg-[#ECFDF5] text-[#059669]'
-                  : ragHealthOnly || hasSupabaseSops
-                    ? 'border-[#BAE6FD] bg-[#EAF5FA] text-[#087EAF]'
-                    : 'border-[#E5EAE8] bg-[#F4F7F6] text-[#64748B]'
-              }`}
-            >
-              {ragExternalVerified
-                ? 'External RAG'
-                : ragHealthOnly
-                  ? 'RAG Unverified'
-                  : hasSupabaseSops
-                    ? 'SOPs / Docs RAG'
-                    : 'RAG Standby'}
-            </div>
-
-            {/* Notification Center Popover Trigger */}
-            <div className="relative">
-              <button
-                onClick={() => setNotifOpen((v) => !v)}
-                title="Open Notification Center"
-                aria-label={`Open Notification Center (${bellCount} unread)`}
-                className="relative inline-flex h-9 w-9 items-center justify-center rounded-lg border border-[#E5EAE8] bg-white text-[#64748B] hover:bg-[#F4F7F6] hover:text-[#17212B] transition-colors shrink-0"
-              >
-                <Bell className="h-4 w-4" />
-                {bellCount > 0 && (
-                  <span className="absolute -top-1 -right-1 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#F43F5E] px-1 font-mono text-[10px] font-semibold text-white tabular-nums">
-                    {bellCount > 9 ? '9+' : bellCount}
-                  </span>
-                )}
-              </button>
-
-              {notifOpen && (
-                <div className="absolute right-0 mt-2 w-80 sm:w-96 rounded-xl border border-[#E5EAE8] bg-white shadow-xl z-50 overflow-hidden">
-                  <div className="flex items-center justify-between border-b border-[#E5EAE8] px-4 py-3">
-                    <div>
-                      <p className="text-[13px] font-semibold text-[#17212B]">Notification Center</p>
-                      <p className="text-[11px] text-[#64748B]">
-                        {unreadNotifCount} unread · In-app &amp; Supabase synced
-                      </p>
-                    </div>
-                    <button
-                      onClick={() => setNotifOpen(false)}
-                      className="rounded p-1 text-[#64748B] hover:bg-[#F4F7F6]"
-                    >
-                      <X className="h-4 w-4" />
-                    </button>
-                  </div>
-
-                  <div className="max-h-80 overflow-y-auto divide-y divide-[#E5EAE8]">
-                    {notifications.length === 0 ? (
-                      <div className="px-4 py-8 text-center text-[12px] text-[#64748B]">
-                        No notifications yet. Technician assignments and monitoring alerts appear here.
-                      </div>
-                    ) : (
-                      notifications.slice(0, 12).map((n) => (
-                        <div
-                          key={n.id}
-                          className={`px-4 py-3 text-[12px] space-y-1 ${n.isRead ? 'bg-white' : 'bg-[#EAF5FA]/40'}`}
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <p className="font-semibold text-[#17212B] leading-snug">{n.title}</p>
-                            <span
-                              className={`rounded-full border px-1.5 py-0.5 text-[10px] font-semibold shrink-0 ${
-                                n.status === 'failed'
-                                  ? 'border-[#FECDD3] bg-[#FFF1F2] text-[#E11D48]'
-                                  : 'border-[#BAE6FD] bg-[#EAF5FA] text-[#087EAF]'
-                              }`}
-                            >
-                              {n.recipientRole}
-                            </span>
-                          </div>
-                          <p className="text-[#475569] leading-snug">{n.message}</p>
-                          <div className="flex items-center justify-between pt-1 text-[11px] text-[#94A3B8]">
-                            <span>
-                              {n.recipientName}
-                              {n.supabaseSynced ? ' · DB synced' : n.status === 'failed' ? ' · Failed' : ''}
-                            </span>
-                            <div className="flex items-center gap-2">
-                              {n.status === 'failed' && authStatus.role === 'manager' && (
-                                <button
-                                  onClick={() => handleRetryNotif(n.id)}
-                                  className="inline-flex items-center gap-1 font-semibold text-[#E11D48] hover:underline"
-                                >
-                                  <RotateCcw className="h-3 w-3" />
-                                  Retry
-                                </button>
-                              )}
-                              {!n.isRead && (
-                                <button
-                                  onClick={() => handleMarkRead(n.id)}
-                                  className="font-semibold text-[#087EAF] hover:underline"
-                                >
-                                  Mark read
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-                      ))
-                    )}
-                  </div>
-
-                  <div className="flex items-center justify-between border-t border-[#E5EAE8] bg-[#FAFCF9] px-4 py-2.5 text-[12px]">
-                    <button
-                      onClick={() => handleNavigate('technician')}
-                      className="font-medium text-[#087EAF] hover:underline"
-                    >
-                      Technician Workspace
-                    </button>
-                    <button
-                      onClick={() => handleNavigate('approvals')}
-                      className="font-medium text-[#475569] hover:text-[#17212B]"
-                    >
-                      Approval Center ({pendingApprovalCount})
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <button
-              onClick={() => loadAll(activeTab === 'schema')}
-              disabled={refreshing}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5EAE8] bg-white px-3 py-2 text-[12px] font-medium text-[#17212B] hover:bg-[#F4F7F6] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 text-[#64748B] ${refreshing ? 'animate-spin' : ''}`} />
-              <span className="hidden sm:inline">Sync State</span>
-            </button>
-
-            {activeTab !== 'chat' && (
-              <button
-                onClick={() => handleNavigate('chat')}
-                className="hidden sm:inline-flex items-center gap-1.5 rounded-lg bg-[#087EAF] px-3.5 py-2 text-[12px] font-medium text-white shadow-xs hover:bg-[#086B96] transition-colors whitespace-nowrap shrink-0"
-              >
-                <Activity className="h-3.5 w-3.5" />
-                Ask Guardian
-              </button>
-            )}
-
-            <button
-              onClick={() => handleNavigate(authStatus.role === 'technician' ? 'technician' : 'approvals')}
-              title={
-                authStatus.authenticated
-                  ? `Signed in as ${authStatus.operatorName} (${authStatus.role})`
-                  : 'Sign in for manager or technician controls'
-              }
-              className="hidden lg:inline-flex items-center gap-2 rounded-lg border border-transparent pl-2 pr-1.5 py-1 hover:bg-[#F4F7F6] transition-colors shrink-0"
-            >
-              <span className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-[#17212B] text-[11px] font-semibold text-white shrink-0">
-                {(authStatus.operatorName || 'FG')
-                  .split(' ')
-                  .map((p) => p[0])
-                  .join('')
-                  .slice(0, 2)
-                  .toUpperCase()}
-              </span>
-              <span className="text-left leading-tight hidden xl:block">
-                <span className="block text-[12px] font-semibold text-[#17212B] max-w-[130px] truncate">
-                  {authStatus.authenticated ? authStatus.operatorName : 'Guest Operator'}
+              <div className="relative w-full">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#64748B]" />
+                <input
+                  type="text"
+                  value={globalSearch}
+                  onChange={(e) => setGlobalSearch(e.target.value)}
+                  placeholder="Ask Guardian about machines, work orders, incidents..."
+                  className="w-full h-10 rounded-xl border border-[#D4E4EE] bg-white pl-9 pr-14 text-[13px] text-[#0F172A] placeholder:text-[#64748B] shadow-[0_1px_2px_rgba(15,23,42,0.03)] focus:border-[#087EAF] focus:outline-none focus:ring-2 focus:ring-[#087EAF]/15 transition-colors"
+                />
+                <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-1.5 py-0.5 text-[11px] font-medium text-[#475569]">
+                  Enter
                 </span>
-                <span className="block text-[10px] font-medium text-[#087EAF]">
-                  {authStatus.authenticated
-                    ? authStatus.role === 'technician'
-                      ? 'Technician Session'
-                      : 'Manager Verified'
-                    : 'Sign In for Approvals'}
-                </span>
-              </span>
-            </button>
+              </div>
+            </form>
 
-            {authStatus.authenticated && (
-              <button
-                onClick={handleSignOut}
-                title="Sign out"
-                aria-label="Sign out"
-                className="hidden lg:inline-flex h-9 w-9 items-center justify-center rounded-lg border border-[#E5EAE8] bg-white text-[#64748B] hover:bg-[#FFF1F2] hover:border-[#FECDD3] hover:text-[#E11D48] transition-colors shrink-0"
+            {/* Right: Live Supabase Indicator, Notifications, Sync State, Reload & Sign Out */}
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <div
+                className={`hidden sm:inline-flex h-9 items-center gap-1.5 rounded-full border px-3 text-[12px] font-semibold whitespace-nowrap ${
+                  dbConnected
+                    ? 'border-[#A7F3D0] bg-[#ECFDF5] text-[#059669]'
+                    : 'border-[#FDE68A] bg-[#FFFBEB] text-[#B45309]'
+                }`}
               >
-                <LogOut className="h-4 w-4" />
-              </button>
-            )}
-          </div>
-        </div>
+                <Database className="h-3.5 w-3.5 shrink-0" />
+                <span>{dbConnected ? 'Live Supabase' : 'DB Pending'}</span>
+              </div>
 
-        {/* Row 2: Horizontal FactoryOps-Style Navigation Strip */}
-        <nav
-          aria-label="Primary navigation"
-          className="hidden lg:block border-t border-[#E5EAE8] bg-white"
-        >
-          <div className="mx-auto flex max-w-[1600px] items-center gap-1 overflow-x-auto px-4 sm:px-6 py-2">
-            {NAV_ITEMS.map((item) => {
-              const Icon = item.icon;
-              const active = activeTab === item.key;
-              const count =
-                item.key === 'approvals'
-                  ? pendingApprovalCount
-                  : item.key === 'technician'
-                    ? activeWorkOrderCount
-                    : 0;
-              return (
+              {/* Notification Center Popover Trigger */}
+              <div className="relative">
                 <button
-                  key={item.key}
-                  onClick={() => handleNavigate(item.key)}
-                  className={`inline-flex items-center gap-2 rounded-lg px-3 py-1.5 text-[14px] font-medium transition-colors whitespace-nowrap shrink-0 ${
-                    active
-                      ? 'bg-[#EAF5FA] text-[#087EAF]'
-                      : 'text-[#475569] hover:bg-[#F4F7F6] hover:text-[#17212B]'
-                  }`}
+                  onClick={() => setNotifOpen((v) => !v)}
+                  title="Open Notification Center"
+                  aria-label={`Open Notification Center (${bellCount} unread)`}
+                  className="relative inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[#D4E4EE] bg-white text-[#1E293B] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#F8FAFC] hover:text-[#087EAF] transition-colors shrink-0"
                 >
-                  <Icon
-                    className={`h-4 w-4 shrink-0 ${active ? 'text-[#087EAF]' : 'text-[#64748B]'}`}
-                  />
-                  <span>{item.label}</span>
-                  {count > 0 && (
-                    <span
-                      className={`ml-0.5 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
-                        active
-                          ? 'bg-[#087EAF] text-white'
-                          : item.key === 'approvals'
-                            ? 'bg-[#FFFBEB] text-[#B45309] border border-[#FDE68A]'
-                            : 'bg-[#EAF5FA] text-[#087EAF] border border-[#BAE6FD]'
-                      }`}
-                    >
-                      {count}
+                  <Bell className="h-4 w-4" />
+                  {bellCount > 0 && (
+                    <span className="absolute -top-1.5 -right-1.5 inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[#EF4444] px-1 text-[10px] font-bold text-white shadow-xs tabular-nums">
+                      {bellCount > 9 ? '9+' : bellCount}
                     </span>
                   )}
                 </button>
-              );
-            })}
+
+                {notifOpen && (
+                  <div className="absolute right-0 mt-2 w-80 sm:w-96 rounded-xl border border-[#E5EAE8] bg-white shadow-xl z-50 overflow-hidden">
+                    <div className="flex items-center justify-between border-b border-[#E5EAE8] px-4 py-3">
+                      <div>
+                        <p className="text-[13px] font-semibold text-[#17212B]">Notification Center</p>
+                        <p className="text-[11px] text-[#64748B]">
+                          {unreadNotifCount} unread · In-app &amp; Supabase synced
+                        </p>
+                      </div>
+                      <button
+                        onClick={() => setNotifOpen(false)}
+                        className="rounded p-1 text-[#64748B] hover:bg-[#F4F7F6]"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+
+                    <div className="max-h-80 overflow-y-auto divide-y divide-[#E5EAE8]">
+                      {notifications.length === 0 ? (
+                        <div className="px-4 py-8 text-center text-[12px] text-[#64748B]">
+                          No notifications yet. Technician assignments and monitoring alerts appear here.
+                        </div>
+                      ) : (
+                        notifications.slice(0, 12).map((n) => (
+                          <div
+                            key={n.id}
+                            className={`px-4 py-3 text-[12px] space-y-1 ${n.isRead ? 'bg-white' : 'bg-[#EAF5FA]/40'}`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <p className="font-semibold text-[#17212B] leading-snug">{n.title}</p>
+                              <span
+                                className={`rounded-full border px-1.5 py-0.5 text-[10px] font-semibold shrink-0 ${
+                                  n.status === 'failed'
+                                    ? 'border-[#FECDD3] bg-[#FFF1F2] text-[#E11D48]'
+                                    : 'border-[#BAE6FD] bg-[#EAF5FA] text-[#087EAF]'
+                                }`}
+                              >
+                                {n.recipientRole}
+                              </span>
+                            </div>
+                            <p className="text-[#475569] leading-snug">{n.message}</p>
+                            <div className="flex items-center justify-between pt-1 text-[11px] text-[#94A3B8]">
+                              <span>
+                                {n.recipientName}
+                                {n.supabaseSynced ? ' · DB synced' : n.status === 'failed' ? ' · Failed' : ''}
+                              </span>
+                              <div className="flex items-center gap-2">
+                                {n.status === 'failed' && authStatus.role === 'manager' && (
+                                  <button
+                                    onClick={() => handleRetryNotif(n.id)}
+                                    className="inline-flex items-center gap-1 font-semibold text-[#E11D48] hover:underline"
+                                  >
+                                    <RotateCcw className="h-3 w-3" />
+                                    Retry
+                                  </button>
+                                )}
+                                {!n.isRead && (
+                                  <button
+                                    onClick={() => handleMarkRead(n.id)}
+                                    className="font-semibold text-[#087EAF] hover:underline"
+                                  >
+                                    Mark read
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-between border-t border-[#E5EAE8] bg-[#FAFCF9] px-4 py-2.5 text-[12px]">
+                      <button
+                        onClick={() => handleNavigate('technician')}
+                        className="font-medium text-[#087EAF] hover:underline"
+                      >
+                        Technician Workspace
+                      </button>
+                      <button
+                        onClick={() => handleNavigate('approvals')}
+                        className="font-medium text-[#475569] hover:text-[#17212B]"
+                      >
+                        Approval Center ({pendingApprovalCount})
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <button
+                onClick={() => loadAll(activeTab === 'schema')}
+                disabled={refreshing}
+                title="Sync State"
+                aria-label="Sync State"
+                className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-[#D4E4EE] bg-white px-2.5 sm:px-3.5 text-[13px] font-semibold text-[#0F172A] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#F8FAFC] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 text-[#334155] ${refreshing ? 'animate-spin' : ''}`} />
+                <span className="hidden sm:inline">Sync State</span>
+              </button>
+
+              <button
+                onClick={() => loadAll(true)}
+                disabled={refreshing}
+                title="Reload Guardian data and schema"
+                aria-label="Reload"
+                className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-[#D4E4EE] bg-white px-2.5 sm:px-3.5 text-[13px] font-semibold text-[#0F172A] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#F8FAFC] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+              >
+                <RotateCcw className={`h-3.5 w-3.5 text-[#334155] ${refreshing ? 'animate-spin' : ''}`} />
+                <span className="hidden sm:inline">Reload</span>
+              </button>
+
+              {authStatus.authenticated && (
+                <button
+                  onClick={handleSignOut}
+                  title="Sign out"
+                  aria-label="Sign out"
+                  className="hidden sm:inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[#D4E4EE] bg-white text-[#475569] shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:bg-[#FFF1F2] hover:border-[#FECDD3] hover:text-[#E11D48] transition-colors shrink-0"
+                >
+                  <LogOut className="h-4 w-4" />
+                </button>
+              )}
+            </div>
           </div>
-        </nav>
+
+          {/* Row 2 — Module Navigation */}
+          <nav
+            aria-label="Primary navigation"
+            className="hidden lg:block rounded-b-2xl border-t border-[#D8EBF4] bg-white"
+          >
+            <div className="flex items-center gap-1 overflow-x-auto px-3 py-2">
+              {NAV_ITEMS.map((item) => {
+                const Icon = item.icon;
+                const active = activeTab === item.key;
+                const count =
+                  item.key === 'approvals'
+                    ? pendingApprovalCount
+                    : item.key === 'technician'
+                      ? activeWorkOrderCount
+                      : 0;
+                return (
+                  <button
+                    key={item.key}
+                    onClick={() => handleNavigate(item.key)}
+                    className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-[13px] transition-colors whitespace-nowrap shrink-0 ${
+                      active
+                        ? 'border-[#BAE6FD]/80 bg-[#E0F2FE] font-semibold text-[#0369A1] shadow-[0_1px_2px_rgba(8,126,175,0.08)]'
+                        : 'border-transparent bg-transparent font-medium text-[#1E293B] hover:bg-[#F1F5F9] hover:text-[#0F172A]'
+                    }`}
+                  >
+                    <Icon
+                      className={`h-4 w-4 shrink-0 ${active ? 'text-[#087EAF]' : 'text-[#475569]'}`}
+                    />
+                    <span>{item.label}</span>
+                    {count > 0 && (
+                      <span
+                        className={`ml-0.5 inline-flex h-5 min-w-[20px] items-center justify-center rounded-full px-1.5 text-[11px] font-semibold tabular-nums ${
+                          item.key === 'approvals'
+                            ? 'border border-[#FDE68A] bg-[#FEF3C7] text-[#B45309]'
+                            : 'border border-[#BAE6FD] bg-[#E0F2FE] text-[#0369A1]'
+                        }`}
+                      >
+                        {count}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </nav>
+        </div>
       </header>
 
       {/* Mobile Navigation Drawer */}
