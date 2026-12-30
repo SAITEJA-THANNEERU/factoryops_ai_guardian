@@ -19,6 +19,11 @@ import type {
   WorkOrderWorkflowStatus,
 } from '../types/guardian';
 import { guardianApi } from '../services/guardianApi';
+import {
+  getRoleDisplayLabel,
+  isValidTechTransition,
+  resolveRoleCapabilities,
+} from '../utils/rbac';
 
 interface TechnicianWorkspaceViewProps {
   workOrders: ResolutionRecord[];
@@ -66,7 +71,12 @@ export function TechnicianWorkspaceView({
 
   const passcodeAllowed = authStatus.passcodeAuthAllowed !== false;
   const techMode = authStatus.technicianMode ?? 'needs_setup';
-  const canUpdate = authStatus.authenticated && (authStatus.role === 'technician' || authStatus.role === 'manager');
+  const permissions = authStatus.authenticated
+    ? authStatus.permissions ??
+      resolveRoleCapabilities(authStatus.ragRole, authStatus.authSource, authStatus.factoryScope)
+    : resolveRoleCapabilities(null, null, null);
+  const isTechnicianActor = authStatus.authenticated && permissions.canExecuteWorkOrders;
+  const isOversightReadOnly = authStatus.authenticated && permissions.isTechnicianOversightReadOnly;
 
   const filtered = workOrders.filter((wo) => {
     const st = wo.workflowStatus ?? 'assigned';
@@ -144,11 +154,7 @@ export function TechnicianWorkspaceView({
       if (workflowStatus === 'completed_awaiting_verification') {
         setCompletingId(null);
         setActionSuccess(
-          updated.workflowStatus === 'verified'
-            ? `Completion confirmed and live telemetry verified healthy! Final report ${updated.finalReport?.id ?? ''} generated.`
-            : updated.workflowStatus === 'reopened'
-              ? 'Completion recorded, but live telemetry still flags an anomaly. Work order reopened and follow-up draft sent to Approval Center.'
-              : 'Completion confirmed. Telemetry unavailable — awaiting manual verification.'
+          `Work order ${updated.workOrderRef ?? updated.id} submitted for Manager verification. Supporting live telemetry snapshot captured — it remains open until a Manager verifies or returns it for rework.`
         );
       } else {
         setActionSuccess(`Updated work order ${updated.workOrderRef ?? updated.id} to ${workflowStatus.replace(/_/g, ' ')}.`);
@@ -188,19 +194,29 @@ export function TechnicianWorkspaceView({
         </div>
       </div>
 
-      {/* Role Auth Card */}
+      {/* Role Auth / Oversight Card */}
       <section
         className={`rounded-xl border p-5 shadow-[0_1px_2px_rgba(23,33,43,0.04)] ${
-          canUpdate ? 'border-[#A7F3D0] bg-[#ECFDF5]/60' : 'border-[#BAE6FD] bg-[#EAF5FA]/50'
+          isTechnicianActor
+            ? 'border-[#A7F3D0] bg-[#ECFDF5]/60'
+            : isOversightReadOnly
+              ? 'border-[#BAE6FD] bg-[#EAF5FA]/60'
+              : 'border-[#BAE6FD] bg-[#EAF5FA]/50'
         }`}
       >
-        {canUpdate ? (
+        {isTechnicianActor || isOversightReadOnly ? (
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
               <p className="text-[14px] font-semibold text-[#17212B]">
                 Signed in as {authStatus.operatorName}{' '}
-                <span className="ml-1.5 rounded-full border border-[#A7F3D0] bg-white px-2 py-0.5 text-[11px] font-semibold capitalize text-[#059669]">
-                  {authStatus.role}
+                <span
+                  className={`ml-1.5 rounded-full border bg-white px-2 py-0.5 text-[11px] font-semibold ${
+                    isTechnicianActor
+                      ? 'border-[#A7F3D0] text-[#059669]'
+                      : 'border-[#BAE6FD] text-[#0369A1]'
+                  }`}
+                >
+                  {getRoleDisplayLabel(authStatus.ragRole, authStatus.role)}
                 </span>
                 <span className="ml-1.5 rounded-full border border-[#BAE6FD] bg-[#EAF5FA] px-2 py-0.5 text-[11px] font-medium text-[#087EAF]">
                   {authStatus.factoryScope === 'GLOBAL' && authStatus.authSource === 'factoryops_bridge'
@@ -209,11 +225,16 @@ export function TechnicianWorkspaceView({
                       ? `Factory ${authStatus.factoryId}`
                       : 'Scoped Session'}
                 </span>
+                {isOversightReadOnly && (
+                  <span className="ml-1.5 rounded-full border border-[#CBD5E1] bg-white px-2 py-0.5 text-[11px] font-semibold text-[#475569]">
+                    Read-Only Supervisor Oversight
+                  </span>
+                )}
               </p>
               <p className="mt-0.5 text-[12px] text-[#475569]">
-                {authStatus.role === 'technician'
-                  ? 'Scoped to your assigned and unassigned work orders in your factory. Work orders owned by other technicians and manager approval actions remain locked (HTTP 403).'
-                  : 'Manager session active — you can inspect or update execution status within your authorized factory scope.'}
+                {isTechnicianActor
+                  ? 'Scoped strictly to work orders assigned to you. Accept, start, pause, or submit completion for Manager verification — approval and verification remain restricted.'
+                  : 'Supervisor oversight mode: inspect execution progress, technician findings, and completion notes. Only the assigned technician can execute Accept, Start Work, Hold, or Confirm Completion.'}
               </p>
             </div>
             <button
@@ -384,11 +405,18 @@ export function TechnicianWorkspaceView({
             const sops = wo.sopInstructions ?? [];
             const isSopOpen = expandedSopId === wo.id;
             const isCompleting = completingId === wo.id;
-            const lockedByOtherTech =
-              authStatus.role === 'technician' &&
+            const isAssignedToCurrentTech =
+              isTechnicianActor &&
               Boolean(wo.assignedTechnicianId) &&
-              authStatus.userId !== wo.assignedTechnicianId;
-            const canUpdateThisWo = canUpdate && !lockedByOtherTech;
+              Boolean(authStatus.userId) &&
+              authStatus.userId === wo.assignedTechnicianId;
+            const lockedByOtherTech =
+              isTechnicianActor && !isAssignedToCurrentTech;
+            const canUpdateThisWo = isAssignedToCurrentTech;
+            const canAccept = canUpdateThisWo && isValidTechTransition(st, 'accepted');
+            const canStart = canUpdateThisWo && isValidTechTransition(st, 'in_progress');
+            const canHold = canUpdateThisWo && isValidTechTransition(st, 'on_hold');
+            const canComplete = canUpdateThisWo && isValidTechTransition(st, 'completed_awaiting_verification');
 
             return (
               <article
@@ -522,17 +550,34 @@ export function TechnicianWorkspaceView({
                   </div>
                 )}
 
-                {/* Action Controls */}
+                {/* Action Controls — Strictly assigned TECHNICIAN only; oversight roles are read-only */}
                 {st !== 'verified' && (
                   <div className="border-t border-[#E5EAE8] pt-4 space-y-3">
-                    {isCompleting ? (
+                    {isOversightReadOnly ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[#475569]">
+                        <span className="inline-flex items-center gap-1.5 font-medium">
+                          <Lock className="h-3.5 w-3.5 text-[#64748B]" />
+                          Read-only supervisor oversight — work-order execution belongs to{' '}
+                          <strong className="text-[#17212B]">
+                            {wo.assignedTechnician ?? 'an assigned technician'}
+                          </strong>
+                          .
+                        </span>
+                        {st === 'completed_awaiting_verification' && (
+                          <span className="rounded-full border border-[#FDE68A] bg-[#FFFBEB] px-2.5 py-0.5 text-[11px] font-semibold text-[#B45309]">
+                            Review in Resolution Tracking
+                          </span>
+                        )}
+                      </div>
+                    ) : isCompleting && canComplete ? (
                       <div className="rounded-lg border border-[#BAE6FD] bg-[#EAF5FA]/40 p-4 space-y-3">
                         <p className="text-[13px] font-semibold text-[#17212B]">
-                          Confirm Maintenance Completion
+                          Submit Completion for Manager Verification
                         </p>
                         <p className="text-[12px] text-[#475569]">
-                          Submitting completion triggers Guardian live telemetry verification. The
-                          machine is NOT marked healthy until verified against Supabase data.
+                          Submitting marks this work order as <strong>Awaiting Verification</strong>,
+                          captures a supporting telemetry snapshot, and notifies your Manager to
+                          verify recovery or return it for rework.
                         </p>
                         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                           <div>
@@ -574,65 +619,73 @@ export function TechnicianWorkspaceView({
                           </button>
                           <button
                             type="button"
-                            disabled={!canUpdateThisWo || busy}
+                            disabled={busy}
                             onClick={() =>
                               handleStatusUpdate(wo.id, 'completed_awaiting_verification')
                             }
                             className="inline-flex items-center gap-1.5 rounded-lg bg-[#10B981] px-4 py-1.5 text-[12px] font-medium text-white hover:bg-[#059669] disabled:opacity-40"
                           >
                             <CheckCircle2 className="h-3.5 w-3.5" />
-                            {busy ? 'Verifying...' : 'Confirm Completion & Verify'}
+                            {busy ? 'Submitting...' : 'Confirm Completion'}
                           </button>
                         </div>
                       </div>
                     ) : (
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-[12px] text-[#64748B]">
-                          {lockedByOtherTech
-                            ? `Assigned to ${wo.assignedTechnician ?? wo.assignedTechnicianId} — you can only update your own work orders.`
-                            : canUpdateThisWo
-                              ? `Ready to update as ${authStatus.operatorName}`
-                              : 'Sign in above to update work-order status.'}
+                          {st === 'completed_awaiting_verification'
+                            ? 'Submitted — awaiting Manager verification or rework feedback.'
+                            : lockedByOtherTech
+                              ? wo.assignedTechnicianId
+                                ? `Assigned to ${wo.assignedTechnician ?? wo.assignedTechnicianId} — you can only update your own work orders.`
+                                : 'Unassigned — awaiting Manager assignment.'
+                              : canUpdateThisWo
+                                ? `Ready to update as ${authStatus.operatorName}`
+                                : 'Sign in as the assigned technician to update work-order status.'}
                         </span>
-                        <div className="flex flex-wrap items-center gap-2">
-                          {(st === 'assigned' || st === 'reopened') && (
-                            <button
-                              disabled={!canUpdateThisWo || busy}
-                              onClick={() => handleStatusUpdate(wo.id, 'accepted')}
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-[#BAE6FD] bg-[#EAF5FA] px-3 py-1.5 text-[12px] font-medium text-[#087EAF] hover:bg-[#d8eef7] disabled:opacity-40"
-                            >
-                              Accept
-                            </button>
-                          )}
-                          {(st === 'assigned' || st === 'accepted' || st === 'on_hold' || st === 'reopened') && (
-                            <button
-                              disabled={!canUpdateThisWo || busy}
-                              onClick={() => handleStatusUpdate(wo.id, 'in_progress')}
-                              className="inline-flex items-center gap-1.5 rounded-lg bg-[#087EAF] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[#086B96] disabled:opacity-40"
-                            >
-                              <PlayCircle className="h-3.5 w-3.5" />
-                              Start Work
-                            </button>
-                          )}
-                          {(st === 'accepted' || st === 'in_progress') && (
-                            <button
-                              disabled={!canUpdateThisWo || busy}
-                              onClick={() => handleStatusUpdate(wo.id, 'on_hold')}
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5EAE8] bg-white px-3 py-1.5 text-[12px] font-medium text-[#475569] hover:bg-[#F4F7F6] disabled:opacity-40"
-                            >
-                              <PauseCircle className="h-3.5 w-3.5" />
-                              Place On Hold
-                            </button>
-                          )}
-                          <button
-                            disabled={!canUpdateThisWo || busy}
-                            onClick={() => setCompletingId(wo.id)}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-[#10B981] px-3.5 py-1.5 text-[12px] font-medium text-white hover:bg-[#059669] disabled:opacity-40"
-                          >
-                            <CheckCircle2 className="h-3.5 w-3.5" />
-                            Confirm Completion
-                          </button>
-                        </div>
+                        {canUpdateThisWo && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            {canAccept && (
+                              <button
+                                disabled={busy}
+                                onClick={() => handleStatusUpdate(wo.id, 'accepted')}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-[#BAE6FD] bg-[#EAF5FA] px-3 py-1.5 text-[12px] font-medium text-[#087EAF] hover:bg-[#d8eef7] disabled:opacity-40"
+                              >
+                                Accept
+                              </button>
+                            )}
+                            {canStart && (
+                              <button
+                                disabled={busy}
+                                onClick={() => handleStatusUpdate(wo.id, 'in_progress')}
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-[#087EAF] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[#086B96] disabled:opacity-40"
+                              >
+                                <PlayCircle className="h-3.5 w-3.5" />
+                                Start Work
+                              </button>
+                            )}
+                            {canHold && (
+                              <button
+                                disabled={busy}
+                                onClick={() => handleStatusUpdate(wo.id, 'on_hold')}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5EAE8] bg-white px-3 py-1.5 text-[12px] font-medium text-[#475569] hover:bg-[#F4F7F6] disabled:opacity-40"
+                              >
+                                <PauseCircle className="h-3.5 w-3.5" />
+                                Place On Hold
+                              </button>
+                            )}
+                            {canComplete && (
+                              <button
+                                disabled={busy}
+                                onClick={() => setCompletingId(wo.id)}
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-[#10B981] px-3.5 py-1.5 text-[12px] font-medium text-white hover:bg-[#059669] disabled:opacity-40"
+                              >
+                                <CheckCircle2 className="h-3.5 w-3.5" />
+                                Confirm Completion
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

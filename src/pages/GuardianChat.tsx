@@ -27,6 +27,7 @@ import type {
 } from '../types/guardian';
 import { guardianApi } from '../services/guardianApi';
 import { useVoiceAgent } from '../hooks/useVoiceAgent';
+import { isNavTabAllowed } from '../utils/rbac';
 
 interface GuardianChatProps {
   conversations: ConversationSummary[];
@@ -626,13 +627,19 @@ export function GuardianChat({
                     <p className="text-[12px] font-semibold text-[#17212B]">
                       Prioritized Recommendations Staged for Approval ({msg.recommendations.length})
                     </p>
-                    <button
-                      onClick={() => onNavigate('approvals')}
-                      className="inline-flex items-center gap-1 text-[12px] font-semibold text-[#087EAF] hover:text-[#086B96]"
-                    >
-                      Review in Approval Center
-                      <ArrowRight className="h-3.5 w-3.5" />
-                    </button>
+                    {isNavTabAllowed(
+                      'approvals',
+                      authStatus?.authenticated ? authStatus.ragRole : null,
+                      authStatus?.authenticated ? authStatus.role : null
+                    ) && (
+                      <button
+                        onClick={() => onNavigate('approvals')}
+                        className="inline-flex items-center gap-1 text-[12px] font-semibold text-[#087EAF] hover:text-[#086B96]"
+                      >
+                        Review in Approval Center
+                        <ArrowRight className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
                   <div className="space-y-2">
                     {msg.recommendations.map((rec) => (

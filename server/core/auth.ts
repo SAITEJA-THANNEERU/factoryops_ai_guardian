@@ -7,7 +7,14 @@ import {
   type RagRole,
 } from './ragJwt.ts';
 
-export type GuardianRole = 'manager' | 'technician';
+import {
+  mapAppRoleToGuardianRole,
+  resolveRoleCapabilities,
+  type GuardianRole,
+  type RoleCapabilities,
+} from '../../src/utils/rbac.ts';
+
+export type { GuardianRole, RoleCapabilities };
 export type AuthSource = 'factoryops_bridge' | 'passcode' | 'claimed_passcode';
 
 export interface ServerRagScope {
@@ -396,8 +403,7 @@ export function createBridgeSession(
   ragScope: ServerRagScope,
   externalSessionId?: string | null
 ): CreatedSession {
-  const guardianRole: GuardianRole =
-    ragScope.ragRole === 'TECHNICIAN' ? 'technician' : 'manager';
+  const guardianRole: GuardianRole = mapAppRoleToGuardianRole(ragScope.ragRole);
   return createSession(
     guardianRole,
     operatorName,
@@ -437,7 +443,12 @@ function createSession(
   const tokenHash = hashToken(token);
   const now = Date.now();
   const resolvedScope: ServerRagScope = ragScope ?? {
-    ragRole: role === 'manager' ? 'MANAGER_SUPERVISOR' : 'TECHNICIAN',
+    ragRole:
+      role === 'manager'
+        ? 'MANAGER_SUPERVISOR'
+        : role === 'planner'
+          ? 'PRODUCTION_PLANNER'
+          : 'TECHNICIAN',
     factoryId: null,
     factoryScope: 'SINGLE_FACTORY',
   };
@@ -544,13 +555,21 @@ export function requireSessionFactoryAccess(
   return sessionFactory === resourceFactoryId;
 }
 
+export function getSessionCapabilities(session: SessionRecord | null | undefined): RoleCapabilities {
+  if (!session) {
+    return resolveRoleCapabilities(null, null, null);
+  }
+  return resolveRoleCapabilities(session.ragRole, session.authSource, session.factoryScope);
+}
+
 export function canApproveOperations(session: SessionRecord | null | undefined): boolean {
-  if (!session || session.role !== 'manager') return false;
-  return (
-    session.ragRole === 'SUPER_ADMIN' ||
-    session.ragRole === 'ADMIN' ||
-    session.ragRole === 'MANAGER_SUPERVISOR'
-  );
+  if (!session) return false;
+  return getSessionCapabilities(session).canApproveDrafts;
+}
+
+export function canAccessIntegrations(session: SessionRecord | null | undefined): boolean {
+  if (!session) return false;
+  return getSessionCapabilities(session).canViewSchemaIntegrations;
 }
 
 export function requireAuthenticatedIfConfigured(
@@ -605,6 +624,29 @@ export function requireManagerAuth(
   next();
 }
 
+export function requireTechnicianAuth(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): void {
+  const session = getSessionFromRequest(req);
+  if (!session) {
+    res.status(401).json({
+      error: 'Technician authentication required to execute work-order actions.',
+      technicianAuthMode: getTechnicianAuthMode(),
+    });
+    return;
+  }
+  if (session.ragRole !== 'TECHNICIAN') {
+    res.status(403).json({
+      error: `Forbidden: Only assigned TECHNICIAN accounts can execute technician work-order actions. Role '${session.ragRole}' has read-only oversight.`,
+    });
+    return;
+  }
+  req.authSession = session;
+  next();
+}
+
 export function requireTechnicianOrManagerAuth(
   req: AuthenticatedRequest,
   res: Response,
@@ -613,7 +655,7 @@ export function requireTechnicianOrManagerAuth(
   const session = getSessionFromRequest(req);
   if (!session) {
     res.status(401).json({
-      error: 'Technician or Manager sign-in required to access this Guardian action.',
+      error: 'Authenticated FactoryOps session required to access this Guardian action.',
       technicianAuthMode: getTechnicianAuthMode(),
       managerAuthMode: getApprovalAuthMode(),
     });

@@ -9,6 +9,7 @@ import type {
   VerificationOutcome,
   WorkOrderWorkflowStatus,
 } from '../../src/types/guardian.ts';
+import { isValidTechTransition } from '../../src/utils/rbac.ts';
 import { DENY_ALL_FACTORY_SCOPE } from '../core/auth.ts';
 import {
   captureMachineTelemetrySnapshot,
@@ -970,13 +971,92 @@ export async function verifyAndFinalizeResolution(params: {
   return record;
 }
 
+export async function returnWorkOrderForRework(params: {
+  resolutionId: string;
+  reason: string;
+  actorName: string;
+  callerFactoryFilter?: string | null;
+}): Promise<ResolutionRecord> {
+  const record = getResolutionById(params.resolutionId);
+  if (!record) {
+    throw new Error(`Work order resolution '${params.resolutionId}' not found.`);
+  }
+  if (
+    params.callerFactoryFilter === DENY_ALL_FACTORY_SCOPE ||
+    (params.callerFactoryFilter && record.factoryId !== params.callerFactoryFilter)
+  ) {
+    throw new ForbiddenError('Forbidden: Cannot return a work order belonging to another factory.');
+  }
+  if (record.workflowStatus === 'verified') {
+    throw new Error('Cannot return a verified and closed work order for rework.');
+  }
+  const cleanReason = params.reason.trim();
+  if (cleanReason.length < 3) {
+    throw new Error('A clear rework reason (at least 3 characters) is required.');
+  }
+
+  const now = new Date().toISOString();
+  record.workflowStatus = 'reopened';
+  record.taskStatus = 'failed';
+  record.verificationStatus = 'verification_pending';
+  record.verificationDetails = `Returned for rework by ${params.actorName}: ${cleanReason}`;
+  record.followUpRecommendation = `Technician rework required: ${cleanReason}`;
+  record.updatedAt = now;
+
+  const reopenSync = await updateOfficialWorkOrderStatus(record.workOrderRef, {
+    status: 'Reopened',
+  });
+  const syncSuffix =
+    !reopenSync.updated && record.supabaseWritten && reopenSync.reason
+      ? ` (Supabase WO sync warning: ${reopenSync.reason})`
+      : '';
+
+  appendTimeline(
+    record,
+    {
+      stage: 'Returned for Rework',
+      actor: params.actorName,
+      role: 'manager',
+      summary: `${cleanReason}${syncSuffix}`,
+    },
+    now
+  );
+
+  saveResolutionRecord(record);
+
+  await dispatchNotification({
+    recipientUserId: record.assignedTechnicianId ?? null,
+    recipientName: record.assignedTechnician ?? 'Assigned Technician',
+    recipientRole: 'technician',
+    factoryId: record.factoryId ?? null,
+    title: `Rework Required: ${record.workOrderRef ?? record.id}`,
+    message: `${params.actorName} returned work order for rework on ${record.targetMachine ?? 'equipment'}: ${cleanReason}`,
+    priority: 'P1',
+    relatedResolutionId: record.id,
+    relatedWorkOrderId: record.supabaseWritten ? record.workOrderRef : null,
+  });
+
+  appendActivity({
+    category: 'resolution_update',
+    actor: params.actorName,
+    title: `Returned for rework: ${record.workOrderRef ?? record.id}`,
+    details: `${cleanReason}${syncSuffix}`,
+    relatedId: record.id,
+    factoryId: record.factoryId ?? null,
+    severity: 'warning',
+  });
+
+  return record;
+}
+
 export async function updateTechnicianWorkOrder(params: {
   resolutionId: string;
   workflowStatus: 'accepted' | 'in_progress' | 'on_hold' | 'completed_awaiting_verification';
   findings?: string;
   completionNotes?: string;
   actorName: string;
-  actorRole: 'technician' | 'manager';
+  actorRole: 'technician' | 'manager' | 'planner';
+  actorRagRole?: string | null;
   actorUserId?: string | null;
   callerFactoryFilter?: string | null;
   simulateMissingTelemetry?: boolean;
@@ -994,20 +1074,34 @@ export async function updateTechnicianWorkOrder(params: {
     throw new ForbiddenError('Forbidden: Cannot update a work order belonging to another factory.');
   }
 
+  if (
+    params.actorRole !== 'technician' ||
+    (params.actorRagRole && params.actorRagRole !== 'TECHNICIAN')
+  ) {
+    throw new ForbiddenError(
+      'Forbidden: Only the assigned TECHNICIAN can accept, start, pause, or complete work orders. Manager/Admin roles have read-only oversight.'
+    );
+  }
+
   if (record.workflowStatus === 'verified') {
     throw new Error('This work order has already been verified and closed.');
   }
 
-  // Enforce technician work-order ownership when assigned to a specific FactoryOps user
-  if (
-    params.actorRole === 'technician' &&
-    record.assignedTechnicianId &&
-    params.actorUserId !== record.assignedTechnicianId
-  ) {
+  // Strict ownership: technicians must match the assigned technician ID (unassigned WOs cannot be executed)
+  if (!record.assignedTechnicianId || !params.actorUserId || params.actorUserId !== record.assignedTechnicianId) {
     throw new ForbiddenError(
-      `Forbidden: Work order '${record.workOrderRef ?? record.id}' is assigned to ${
-        record.assignedTechnician ?? record.assignedTechnicianId
-      }. Technicians can only update their own assigned work orders.`
+      record.assignedTechnicianId
+        ? `Forbidden: Work order '${record.workOrderRef ?? record.id}' is assigned to ${
+            record.assignedTechnician ?? record.assignedTechnicianId
+          }. Technicians can only update their own assigned work orders.`
+        : `Forbidden: Work order '${record.workOrderRef ?? record.id}' has not been assigned to you yet. A Manager must assign a technician first.`
+    );
+  }
+
+  const currentStatus = record.workflowStatus ?? 'assigned';
+  if (!isValidTechTransition(currentStatus, params.workflowStatus)) {
+    throw new Error(
+      `Invalid work-order transition from '${currentStatus}' to '${params.workflowStatus}'.`
     );
   }
 
@@ -1025,19 +1119,54 @@ export async function updateTechnicianWorkOrder(params: {
 
   if (params.workflowStatus === 'accepted') {
     record.acceptedAt = now;
-    if (!record.assignedTechnician && params.actorRole === 'technician') {
-      record.assignedTechnician = params.actorName;
-      record.assignedTechnicianId = params.actorUserId ?? null;
-    }
   } else if (params.workflowStatus === 'in_progress') {
     record.startedAt = record.startedAt ?? now;
   } else if (params.workflowStatus === 'completed_awaiting_verification') {
     record.completedAt = now;
-    // Never mark verified here — explicitly awaiting Guardian live verification!
     record.verificationStatus = 'verification_pending';
     record.verificationDetails =
-      'Technician confirmed completion. Running Guardian live telemetry verification...';
+      'Technician submitted completion. Awaiting Manager review and live telemetry verification before closure.';
     updateInvestigationStatus(record.investigationId, 'monitoring_recovery');
+
+    // Capture live post-maintenance telemetry as supporting evidence WITHOUT auto-verifying or closing.
+    if (params.simulateMissingTelemetry) {
+      record.afterSnapshot = {
+        capturedAt: now,
+        machineId: record.targetMachine,
+        machineName: record.targetMachineName ?? null,
+        status: null,
+        healthScore: null,
+        oee: null,
+        temperatureC: null,
+        vibrationMms: null,
+        flaggedReasons: [],
+        sourceTable: null,
+        dataAvailable: false,
+      };
+    } else if (params.simulatePersistentAnomaly) {
+      record.afterSnapshot = {
+        capturedAt: now,
+        machineId: record.targetMachine,
+        machineName: record.targetMachineName ?? record.targetMachine,
+        status: 'Critical',
+        healthScore: 48,
+        oee: 52,
+        temperatureC: 94,
+        vibrationMms: 8.6,
+        flaggedReasons: ['High temperature persists (94°C)', 'Critical health score (48%)'],
+        sourceTable: 'machines',
+        dataAvailable: true,
+      };
+    } else {
+      try {
+        record.afterSnapshot = await captureMachineTelemetrySnapshot(
+          record.targetMachine,
+          params.callerFactoryFilter
+        );
+      } catch {
+        // Keep completion submission intact if telemetry lookup temporarily fails
+      }
+    }
   }
 
   const techWoSync = await updateOfficialWorkOrderStatus(record.workOrderRef, {
@@ -1055,7 +1184,7 @@ export async function updateTechnicianWorkOrder(params: {
         ? 'Maintenance In Progress'
         : params.workflowStatus === 'on_hold'
           ? 'Maintenance On Hold'
-          : 'Completion Confirmed';
+          : 'Completion Submitted (Awaiting Verification)';
 
   const syncSuffix =
     !techWoSync.updated && record.supabaseWritten && techWoSync.reason
@@ -1067,7 +1196,7 @@ export async function updateTechnicianWorkOrder(params: {
     {
       stage: stageLabel,
       actor: params.actorName,
-      role: params.actorRole,
+      role: 'technician',
       summary: `${
         params.completionNotes?.trim() ||
         params.findings?.trim() ||
@@ -1079,6 +1208,19 @@ export async function updateTechnicianWorkOrder(params: {
 
   saveResolutionRecord(record);
 
+  if (params.workflowStatus === 'completed_awaiting_verification') {
+    await dispatchNotification({
+      recipientName: 'Operations Manager',
+      recipientRole: 'manager',
+      factoryId: record.factoryId ?? null,
+      title: `Ready for Verification: ${record.workOrderRef ?? record.id}`,
+      message: `${params.actorName} confirmed completion on ${record.targetMachine ?? 'equipment'}. Review supporting telemetry and verify or return for rework.`,
+      priority: 'P2',
+      relatedResolutionId: record.id,
+      relatedWorkOrderId: record.supabaseWritten ? record.workOrderRef : null,
+    });
+  }
+
   appendActivity({
     category: 'technician_update',
     actor: params.actorName,
@@ -1086,19 +1228,14 @@ export async function updateTechnicianWorkOrder(params: {
     details: `${record.title}${record.technicianFindings ? ` · Findings: ${record.technicianFindings}` : ''}${record.completionNotes ? ` · Notes: ${record.completionNotes}` : ''}${syncSuffix}`,
     relatedId: record.id,
     factoryId: record.factoryId ?? null,
-    severity: !techWoSync.updated && record.supabaseWritten ? 'warning' : params.workflowStatus === 'on_hold' ? 'warning' : 'info',
+    ownerUserId: params.actorUserId ?? null,
+    severity:
+      !techWoSync.updated && record.supabaseWritten
+        ? 'warning'
+        : params.workflowStatus === 'on_hold'
+          ? 'warning'
+          : 'info',
   });
-
-  // Automatically trigger Guardian live telemetry verification upon technician confirmation!
-  if (params.workflowStatus === 'completed_awaiting_verification') {
-    return verifyAndFinalizeResolution({
-      resolutionId: record.id,
-      actorName: 'FactoryOps Guardian',
-      callerFactoryFilter: params.callerFactoryFilter,
-      simulateMissingTelemetry: params.simulateMissingTelemetry,
-      simulatePersistentAnomaly: params.simulatePersistentAnomaly,
-    });
-  }
 
   return record;
 }

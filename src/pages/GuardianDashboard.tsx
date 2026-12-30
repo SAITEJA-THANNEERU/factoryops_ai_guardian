@@ -27,11 +27,13 @@ import {
   ShieldCheck,
   Wrench,
 } from 'lucide-react';
-import type { FactoryOverviewData } from '../types/guardian';
+import type { FactoryOverviewData, ManagerAuthStatus } from '../types/guardian';
+import { isNavTabAllowed } from '../utils/rbac';
 
 interface GuardianDashboardProps {
   overview: FactoryOverviewData | null;
   loading: boolean;
+  authStatus?: ManagerAuthStatus;
   onRefresh: () => void;
   onNavigate: (tab: string) => void;
 }
@@ -64,9 +66,14 @@ function formatMetric(value: number | null): string {
 export function GuardianDashboard({
   overview,
   loading,
+  authStatus,
   onRefresh,
   onNavigate,
 }: GuardianDashboardProps) {
+  const effectiveRagRole = authStatus?.authenticated ? authStatus.ragRole : null;
+  const effectiveFallbackRole = authStatus?.authenticated ? authStatus.role : null;
+  const canOpenApprovals = isNavTabAllowed('approvals', effectiveRagRole, effectiveFallbackRole);
+  const canOpenSchema = isNavTabAllowed('schema', effectiveRagRole, effectiveFallbackRole);
   const [chartView, setChartView] = useState<ChartView>('production');
 
   if (loading && !overview) {
@@ -182,7 +189,7 @@ export function GuardianDashboard({
           : 'bg-[#F4F7F6] text-[#64748B]',
       icon: ClipboardCheck,
       iconWrapClass: 'bg-[#F0F9FF] text-[#0EA5E9]',
-      onClick: () => onNavigate('approvals'),
+      onClick: canOpenApprovals ? () => onNavigate('approvals') : undefined,
     },
   ];
 
@@ -200,8 +207,8 @@ export function GuardianDashboard({
       value: formatMetric(overview.metrics.sparePartsLowStock),
       sub: dbConnected ? `Table: ${overview.supabase.domainMapping.spare_parts ?? '—'}` : 'Awaiting DB',
       icon: Package,
-      action: () => onNavigate('schema'),
-      actionLabel: 'Schema',
+      action: canOpenSchema ? () => onNavigate('schema') : () => onNavigate('chat'),
+      actionLabel: canOpenSchema ? 'Schema' : 'Ask Guardian',
     },
     {
       label: 'Confirmed SOP Records',
@@ -271,13 +278,15 @@ export function GuardianDashboard({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-            <button
-              onClick={() => onNavigate('schema')}
-              className="inline-flex items-center gap-2 rounded-lg border border-[#E5EAE8] bg-white px-3.5 py-2 text-[13px] font-medium text-[#17212B] hover:bg-[#F4F7F6] transition-colors whitespace-nowrap"
-            >
-              <Database className="h-4 w-4 text-[#087EAF]" />
-              Schema & Integrations
-            </button>
+            {canOpenSchema && (
+              <button
+                onClick={() => onNavigate('schema')}
+                className="inline-flex items-center gap-2 rounded-lg border border-[#E5EAE8] bg-white px-3.5 py-2 text-[13px] font-medium text-[#17212B] hover:bg-[#F4F7F6] transition-colors whitespace-nowrap"
+              >
+                <Database className="h-4 w-4 text-[#087EAF]" />
+                Schema & Integrations
+              </button>
+            )}
             <button
               onClick={() => onNavigate('chat')}
               className="inline-flex items-center gap-2 rounded-lg bg-[#087EAF] px-4 py-2 text-[13px] font-medium text-white shadow-xs hover:bg-[#086B96] transition-colors whitespace-nowrap"
@@ -706,12 +715,14 @@ export function GuardianDashboard({
               <AlertTriangle className="h-4 w-4 shrink-0 text-[#F59E0B]" />
               <span>Optional Pending Integrations & Configuration Warnings</span>
             </div>
-            <button
-              onClick={() => onNavigate('schema')}
-              className="text-[12px] font-semibold text-[#087EAF] hover:text-[#086B96] whitespace-nowrap"
-            >
-              Inspect Contracts
-            </button>
+            {canOpenSchema && (
+              <button
+                onClick={() => onNavigate('schema')}
+                className="text-[12px] font-semibold text-[#087EAF] hover:text-[#086B96] whitespace-nowrap"
+              >
+                Inspect Contracts
+              </button>
+            )}
           </div>
           <ul className="space-y-1 text-[12px] text-[#78350F]">
             {overview.pendingConfigNotices.map((notice, idx) => (

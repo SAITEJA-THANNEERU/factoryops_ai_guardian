@@ -2,6 +2,7 @@ import express from 'express';
 import { z } from 'zod';
 import {
   DENY_ALL_FACTORY_SCOPE,
+  canAccessIntegrations,
   checkManagerPasscodeValid,
   checkTechnicianPasscodeValid,
   claimFirstRunPasscode,
@@ -12,6 +13,7 @@ import {
   getApprovalAuthMode,
   getClientRateKey,
   getFactoryFilter,
+  getSessionCapabilities,
   getSessionFromRequest,
   getTechnicianAuthMode,
   hasVerifiedGlobalScope,
@@ -20,6 +22,7 @@ import {
   requireAuthenticatedIfConfigured,
   requireManagerAuth,
   requireSessionFactoryAccess,
+  requireTechnicianAuth,
   requireTechnicianOrManagerAuth,
   revokeSession,
   revokeSessionsByExternalId,
@@ -50,6 +53,7 @@ import {
   ForbiddenError,
   assignTechnicianToResolution,
   processApprovalDecision,
+  returnWorkOrderForRework,
   updateApprovalDraft,
   updateResolutionProgress,
   updateTechnicianWorkOrder,
@@ -167,6 +171,14 @@ const verifySchema = z.object({
   simulatePersistentAnomaly: z.boolean().optional(),
 });
 
+const reworkSchema = z.object({
+  reason: z
+    .string()
+    .trim()
+    .min(3, 'Please provide a rework reason (at least 3 characters).')
+    .max(1000),
+});
+
 const monitoringConfigSchema = z.object({
   enabled: z.boolean().optional(),
   monitoringIntervalMinutes: z.number().int().min(1).max(1440).optional(),
@@ -262,6 +274,7 @@ guardianRouter.get('/auth/status', (req, res) => {
     factoryId: session?.factoryId ?? null,
     factoryScope: session?.factoryScope ?? null,
     authSource: session?.authSource ?? null,
+    permissions: getSessionCapabilities(session),
     bridgeConfigured: Boolean(cfg.factoryOpsBridgeJwtSecret),
     requireAuth: cfg.requireAuth,
     isProduction: isProductionEnv(),
@@ -333,6 +346,19 @@ guardianRouter.post('/auth/bridge', async (req, res) => {
     factoryId: session.factoryId,
     factoryScope: session.factoryScope,
     authSource: session.authSource,
+    permissions: getSessionCapabilities({
+      tokenHash: '',
+      role: session.role,
+      operatorName: session.operatorName,
+      userId: session.userId,
+      ragRole: session.ragRole,
+      factoryId: session.factoryId,
+      factoryScope: session.factoryScope,
+      authSource: session.authSource,
+      externalSessionId: check.externalSessionId ?? null,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+    }),
     bridgeConfigured: Boolean(cfg.factoryOpsBridgeJwtSecret),
     requireAuth: cfg.requireAuth,
     isProduction: isProductionEnv(),
@@ -446,6 +472,19 @@ guardianRouter.post('/auth/claim', (req, res) => {
       factoryId: result.factoryId,
       factoryScope: result.factoryScope,
       authSource: result.authSource,
+      permissions: getSessionCapabilities({
+        tokenHash: '',
+        role: result.role,
+        operatorName: result.operatorName,
+        userId: result.userId,
+        ragRole: result.ragRole,
+        factoryId: result.factoryId,
+        factoryScope: result.factoryScope,
+        authSource: result.authSource,
+        externalSessionId: null,
+        createdAt: Date.now(),
+        expiresAt: Date.now() + 60_000,
+      }),
       isProduction: isProductionEnv(),
       passcodeAuthAllowed: isPasscodeAuthAllowed(),
       mode: getApprovalAuthMode(),
@@ -521,6 +560,19 @@ guardianRouter.post('/auth/login', (req, res) => {
     factoryId: verified.factoryId,
     factoryScope: verified.factoryScope,
     authSource: verified.authSource,
+    permissions: getSessionCapabilities({
+      tokenHash: '',
+      role: verified.role,
+      operatorName: verified.operatorName,
+      userId: verified.userId,
+      ragRole: verified.ragRole,
+      factoryId: verified.factoryId,
+      factoryScope: verified.factoryScope,
+      authSource: verified.authSource,
+      externalSessionId: null,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+    }),
     bridgeConfigured: Boolean(cfg.factoryOpsBridgeJwtSecret),
     requireAuth: cfg.requireAuth,
     isProduction: isProductionEnv(),
@@ -579,6 +631,19 @@ guardianRouter.post('/auth/technician/claim', (req, res) => {
       factoryId: result.factoryId,
       factoryScope: result.factoryScope,
       authSource: result.authSource,
+      permissions: getSessionCapabilities({
+        tokenHash: '',
+        role: result.role,
+        operatorName: result.operatorName,
+        userId: result.userId,
+        ragRole: result.ragRole,
+        factoryId: result.factoryId,
+        factoryScope: result.factoryScope,
+        authSource: result.authSource,
+        externalSessionId: null,
+        createdAt: Date.now(),
+        expiresAt: Date.now() + 60_000,
+      }),
       isProduction: isProductionEnv(),
       passcodeAuthAllowed: isPasscodeAuthAllowed(),
       technicianMode: getTechnicianAuthMode(),
@@ -653,6 +718,19 @@ guardianRouter.post('/auth/technician/login', (req, res) => {
     factoryId: verified.factoryId,
     factoryScope: verified.factoryScope,
     authSource: verified.authSource,
+    permissions: getSessionCapabilities({
+      tokenHash: '',
+      role: verified.role,
+      operatorName: verified.operatorName,
+      userId: verified.userId,
+      ragRole: verified.ragRole,
+      factoryId: verified.factoryId,
+      factoryScope: verified.factoryScope,
+      authSource: verified.authSource,
+      externalSessionId: null,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+    }),
     bridgeConfigured: Boolean(cfg.factoryOpsBridgeJwtSecret),
     requireAuth: cfg.requireAuth,
     isProduction: isProductionEnv(),
@@ -841,6 +919,12 @@ guardianRouter.get('/agents/status', requireAuthenticatedIfConfigured, async (_r
 
 // Manager-only diagnostic probe to verify authenticated Advanced RAG /chat round-trip without exposing tokens/secrets
 guardianRouter.post('/rag/probe', requireManagerAuth, async (req: AuthenticatedRequest, res) => {
+  if (!canAccessIntegrations(req.managerSession)) {
+    res.status(403).json({
+      error: `Forbidden: Role '${req.managerSession?.ragRole}' cannot run integration diagnostic probes.`,
+    });
+    return;
+  }
   const parsed = ragProbeSchema.safeParse(req.body ?? {});
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid probe input' });
@@ -1107,10 +1191,19 @@ guardianRouter.get('/recommendations', requireAuthenticatedIfConfigured, (req: A
 
 // Approvals & Manual Operational Drafts
 guardianRouter.get('/approvals', requireAuthenticatedIfConfigured, (req: AuthenticatedRequest, res) => {
+  if (
+    req.authSession &&
+    (req.authSession.ragRole === 'TECHNICIAN' || req.authSession.ragRole === 'PRODUCTION_PLANNER')
+  ) {
+    res.status(403).json({
+      error: `Forbidden: Role '${req.authSession.ragRole}' is not authorized to access the Approval Center.`,
+    });
+    return;
+  }
   res.json({ approvals: getApprovalItems(getFactoryFilter(req.authSession)) });
 });
 
-guardianRouter.post('/work-order-drafts', requireTechnicianOrManagerAuth, async (req: AuthenticatedRequest, res) => {
+guardianRouter.post('/work-order-drafts', requireManagerAuth, async (req: AuthenticatedRequest, res) => {
   const parsed = manualDraftSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid draft payload' });
@@ -1335,7 +1428,15 @@ guardianRouter.post(
 
 // Resolution Tracking & Post-Approval Lifecycle
 guardianRouter.get('/resolutions', requireAuthenticatedIfConfigured, (req: AuthenticatedRequest, res) => {
-  res.json({ resolutions: getResolutionRecords(getFactoryFilter(req.authSession)) });
+  const all = getResolutionRecords(getFactoryFilter(req.authSession));
+  if (req.authSession?.ragRole === 'TECHNICIAN') {
+    const uid = req.authSession.userId;
+    res.json({
+      resolutions: uid ? all.filter((r) => r.assignedTechnicianId === uid) : [],
+    });
+    return;
+  }
+  res.json({ resolutions: all });
 });
 
 guardianRouter.get('/resolutions/:id/report', requireAuthenticatedIfConfigured, (req: AuthenticatedRequest, res) => {
@@ -1346,6 +1447,13 @@ guardianRouter.get('/resolutions/:id/report', requireAuthenticatedIfConfigured, 
   }
   if (req.authSession && !requireSessionFactoryAccess(req.authSession, rec.factoryId)) {
     res.status(403).json({ error: 'Forbidden: Resolution report belongs to another factory scope.' });
+    return;
+  }
+  if (
+    req.authSession?.ragRole === 'TECHNICIAN' &&
+    (!req.authSession.userId || rec.assignedTechnicianId !== req.authSession.userId)
+  ) {
+    res.status(403).json({ error: 'Forbidden: Technicians can only access reports for their own assigned work orders.' });
     return;
   }
   res.json({ report: rec.finalReport ?? null });
@@ -1422,6 +1530,37 @@ guardianRouter.post(
   }
 );
 
+guardianRouter.post(
+  '/resolutions/:id/rework',
+  requireManagerAuth,
+  async (req: AuthenticatedRequest, res) => {
+    const parsed = reworkSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid rework payload' });
+      return;
+    }
+    try {
+      const updated = await returnWorkOrderForRework({
+        resolutionId: String(req.params.id),
+        reason: parsed.data.reason,
+        actorName: req.managerSession?.operatorName || 'Operations Manager',
+        callerFactoryFilter: hasVerifiedGlobalScope(req.managerSession)
+          ? null
+          : getFactoryFilter(req.managerSession),
+      });
+      res.json(updated);
+    } catch (err: unknown) {
+      if (err instanceof ForbiddenError) {
+        res.status(403).json({ error: err.message });
+        return;
+      }
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to return work order for rework',
+      });
+    }
+  }
+);
+
 guardianRouter.patch(
   '/resolutions/:id',
   requireManagerAuth,
@@ -1460,12 +1599,22 @@ guardianRouter.patch(
   }
 );
 
-// Technician Workspace (technicians only see their own assigned work orders when linked)
+// Technician Workspace (strict ownership: technicians only see & update their own assigned work orders)
 guardianRouter.get('/technician/work-orders', requireAuthenticatedIfConfigured, (req: AuthenticatedRequest, res) => {
   const session = req.authSession;
+  if (session?.ragRole === 'PRODUCTION_PLANNER') {
+    res.status(403).json({
+      error: "Forbidden: Role 'PRODUCTION_PLANNER' does not have access to Technician Workspace.",
+    });
+    return;
+  }
   const all = getResolutionRecords(getFactoryFilter(session));
-  if (session?.role === 'technician' && session.userId) {
-    const own = all.filter((r) => !r.assignedTechnicianId || r.assignedTechnicianId === session.userId);
+  if (session?.ragRole === 'TECHNICIAN') {
+    if (!session.userId) {
+      res.json({ workOrders: [] });
+      return;
+    }
+    const own = all.filter((r) => r.assignedTechnicianId === session.userId);
     res.json({ workOrders: own });
     return;
   }
@@ -1474,7 +1623,7 @@ guardianRouter.get('/technician/work-orders', requireAuthenticatedIfConfigured, 
 
 guardianRouter.post(
   '/technician/work-orders/:id/update',
-  requireTechnicianOrManagerAuth,
+  requireTechnicianAuth,
   async (req: AuthenticatedRequest, res) => {
     const parsed = technicianUpdateSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -1482,15 +1631,16 @@ guardianRouter.post(
       return;
     }
     try {
-      const session = req.authSession;
+      const session = req.authSession!;
       const updated = await updateTechnicianWorkOrder({
         resolutionId: String(req.params.id),
         workflowStatus: parsed.data.workflowStatus,
         findings: parsed.data.findings,
         completionNotes: parsed.data.completionNotes,
-        actorName: session?.operatorName || 'Technician',
-        actorRole: session?.role || 'technician',
-        actorUserId: session?.userId ?? null,
+        actorName: session.operatorName || 'Technician',
+        actorRole: session.role,
+        actorRagRole: session.ragRole,
+        actorUserId: session.userId ?? null,
         callerFactoryFilter: hasVerifiedGlobalScope(session) ? null : getFactoryFilter(session),
         simulateMissingTelemetry:
           process.env.NODE_ENV !== 'production'
@@ -1680,10 +1830,32 @@ guardianRouter.post(
   }
 );
 
-// Activity History
+// Activity History (scoped strictly for TECHNICIAN to own activities & assigned work orders)
 guardianRouter.get('/activity', requireAuthenticatedIfConfigured, (req: AuthenticatedRequest, res) => {
   const category = typeof req.query.category === 'string' ? req.query.category : undefined;
   const limitRaw = Number(req.query.limit ?? 100);
   const limit = Number.isNaN(limitRaw) ? 100 : Math.min(Math.max(limitRaw, 1), 300);
-  res.json({ activities: getActivities(category, limit, getFactoryFilter(req.authSession)) });
+  const factoryFilter = getFactoryFilter(req.authSession);
+  const activities = getActivities(category, limit, factoryFilter);
+  if (req.authSession?.ragRole === 'TECHNICIAN') {
+    const uid = req.authSession.userId;
+    if (!uid) {
+      res.json({ activities: [] });
+      return;
+    }
+    const ownResIds = new Set(
+      getResolutionRecords(factoryFilter)
+        .filter((r) => r.assignedTechnicianId === uid)
+        .map((r) => r.id)
+    );
+    const scoped = activities.filter(
+      (a) =>
+        a.ownerUserId === uid ||
+        (a.relatedId !== null && ownResIds.has(a.relatedId)) ||
+        a.actor === req.authSession?.operatorName
+    );
+    res.json({ activities: scoped });
+    return;
+  }
+  res.json({ activities });
 });

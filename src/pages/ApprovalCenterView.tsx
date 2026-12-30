@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Check, Lock, LogOut, Pencil, Plus, RotateCcw, Search, ShieldCheck, X } from 'lucide-react';
 import type { ApprovalItem, ManagerAuthStatus, TechnicianProfile } from '../types/guardian';
 import { guardianApi } from '../services/guardianApi';
+import { resolveRoleCapabilities } from '../utils/rbac';
 
 interface ApprovalCenterViewProps {
   approvals: ApprovalItem[];
@@ -42,8 +43,13 @@ export function ApprovalCenterView({
   const [editSummary, setEditSummary] = useState('');
   const [editReason, setEditReason] = useState('');
   const [editStepsText, setEditStepsText] = useState('');
-  const isManagerAuthed = authStatus.authenticated && authStatus.role === 'manager';
-  const isTechSession = authStatus.authenticated && authStatus.role === 'technician';
+  const permissions = authStatus.authenticated
+    ? authStatus.permissions ??
+      resolveRoleCapabilities(authStatus.ragRole, authStatus.authSource, authStatus.factoryScope)
+    : resolveRoleCapabilities(null, null, null);
+  const isManagerAuthed = authStatus.authenticated && permissions.canApproveDrafts;
+  const canCreateDrafts = authStatus.authenticated && permissions.canCreateDrafts;
+  const isTechSession = authStatus.authenticated && !permissions.canApproveDrafts;
 
   const [showNewDraft, setShowNewDraft] = useState(false);
   const [draftType, setDraftType] = useState<ApprovalItem['actionType']>('work_order');
@@ -235,13 +241,15 @@ export function ApprovalCenterView({
             Human-in-the-loop governance queue for staged work orders, incidents, and maintenance plans
           </p>
         </div>
-        <button
-          onClick={() => setShowNewDraft((v) => !v)}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-[#087EAF] px-3.5 py-2 text-[13px] font-medium text-white shadow-xs hover:bg-[#086B96] transition-colors whitespace-nowrap shrink-0"
-        >
-          <Plus className="h-4 w-4" />
-          {showNewDraft ? 'Cancel Draft' : 'Draft Work Order / Incident'}
-        </button>
+        {canCreateDrafts && (
+          <button
+            onClick={() => setShowNewDraft((v) => !v)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#087EAF] px-3.5 py-2 text-[13px] font-medium text-white shadow-xs hover:bg-[#086B96] transition-colors whitespace-nowrap shrink-0"
+          >
+            <Plus className="h-4 w-4" />
+            {showNewDraft ? 'Cancel Draft' : 'Draft Work Order / Incident'}
+          </button>
+        )}
       </div>
 
       {/* Manager Authorization Bar */}

@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { ChevronDown, ChevronRight, Database, RefreshCw } from 'lucide-react';
 import type { DomainRole, FactoryOverviewData, ManagerAuthStatus } from '../types/guardian';
 import { guardianApi } from '../services/guardianApi';
+import { resolveRoleCapabilities } from '../utils/rbac';
 
 interface SchemaIntegrationsViewProps {
   overview: FactoryOverviewData | null;
@@ -44,8 +45,11 @@ export function SchemaIntegrationsView({
   }
 
   const { supabase, rag, ml, persistence } = overview;
-  const isManagerAuthed = Boolean(authStatus?.authenticated && authStatus.role === 'manager');
-  const canProbeRag = isManagerAuthed && Boolean(authStatus?.userId);
+  const permissions = authStatus?.authenticated
+    ? authStatus.permissions ??
+      resolveRoleCapabilities(authStatus.ragRole, authStatus.authSource, authStatus.factoryScope)
+    : resolveRoleCapabilities(null, null, null);
+  const canProbeRag = Boolean(authStatus?.authenticated && permissions.canProbeRag && authStatus?.userId);
 
   async function handleProbeRag() {
     setProbingRag(true);
@@ -310,13 +314,13 @@ export function SchemaIntegrationsView({
             >
               {probingRag ? 'Probing /chat...' : 'Verify Authenticated /chat'}
             </button>
-            {!isManagerAuthed ? (
+            {!permissions.canProbeRag ? (
               <span className="text-[11px] text-[#64748B]">
-                Sign in as a linked Manager in Approval Center to run live /chat verification.
+                Sign in with an Admin or Super Admin FactoryOps SSO session to run live /chat verification.
               </span>
             ) : !authStatus?.userId ? (
               <span className="text-[11px] text-[#B45309]">
-                Unlinked passcode session — select a FactoryOps user profile when signing in to mint a RAG JWT.
+                Linked FactoryOps user identity required to mint a RAG JWT.
               </span>
             ) : null}
           </div>

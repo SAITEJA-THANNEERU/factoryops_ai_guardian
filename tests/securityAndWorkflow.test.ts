@@ -31,6 +31,11 @@ import {
   createSsoBridgeController,
   resolveTrustedParentOrigins,
 } from '../src/utils/ssoBridge.ts';
+import {
+  getAllowedNavTabs,
+  isValidTechTransition,
+  resolveRoleCapabilities,
+} from '../src/utils/rbac.ts';
 import { generateGuardianContent, isGeminiConfigured } from '../server/core/geminiClient.ts';
 import { guardianRouter } from '../server/api/guardianRoutes.ts';
 import {
@@ -63,6 +68,8 @@ import {
   saveResolutionRecord,
   getMonitoringAlerts,
   getApprovalItemById,
+  getNotifications,
+  appendActivity,
   getResolutionRecords,
   getInvestigations,
   getConversationSummaries,
@@ -1707,4 +1714,443 @@ test('SSO bridge handles GUARDIAN_LOGOUT cleanly and rejects invalid/expired tok
 
   // Verify strict CSP frame-ancestors header value matches FactoryOps origin only
   assert.equal(getFrameAncestorsCsp(), 'frame-ancestors https://factoryops.ai.studio');
+});
+
+test('RBAC Test A: navigation visibility and role capabilities matrix for all 5 roles', () => {
+  assert.deepEqual(getAllowedNavTabs('SUPER_ADMIN'), [
+    'overview',
+    'chat',
+    'investigations',
+    'recommendations',
+    'approvals',
+    'technician',
+    'resolutions',
+    'activity',
+    'schema',
+  ]);
+  assert.deepEqual(getAllowedNavTabs('ADMIN'), [
+    'overview',
+    'chat',
+    'investigations',
+    'recommendations',
+    'approvals',
+    'technician',
+    'resolutions',
+    'activity',
+    'schema',
+  ]);
+  assert.deepEqual(getAllowedNavTabs('MANAGER_SUPERVISOR'), [
+    'overview',
+    'chat',
+    'investigations',
+    'recommendations',
+    'approvals',
+    'technician',
+    'resolutions',
+    'activity',
+  ]);
+  assert.deepEqual(getAllowedNavTabs('PRODUCTION_PLANNER'), [
+    'overview',
+    'chat',
+    'investigations',
+    'recommendations',
+    'resolutions',
+    'activity',
+  ]);
+  assert.deepEqual(getAllowedNavTabs('TECHNICIAN'), [
+    'overview',
+    'chat',
+    'technician',
+    'investigations',
+    'activity',
+  ]);
+
+  const superCaps = resolveRoleCapabilities('SUPER_ADMIN', 'factoryops_bridge', 'GLOBAL');
+  assert.equal(superCaps.canExecuteWorkOrders, false);
+  assert.equal(superCaps.isTechnicianOversightReadOnly, true);
+  assert.equal(superCaps.canCrossFactoryAccess, true);
+  assert.equal(superCaps.canProbeRag, true);
+
+  const adminCaps = resolveRoleCapabilities('ADMIN', 'factoryops_bridge', 'SINGLE_FACTORY');
+  assert.equal(adminCaps.canExecuteWorkOrders, false);
+  assert.equal(adminCaps.isTechnicianOversightReadOnly, true);
+  assert.equal(adminCaps.canViewSchemaIntegrations, true);
+  assert.equal(adminCaps.canCrossFactoryAccess, false);
+
+  const mgrCaps = resolveRoleCapabilities('MANAGER_SUPERVISOR', 'factoryops_bridge', 'SINGLE_FACTORY');
+  assert.equal(mgrCaps.canApproveDrafts, true);
+  assert.equal(mgrCaps.canVerifyWorkOrders, true);
+  assert.equal(mgrCaps.canReturnForRework, true);
+  assert.equal(mgrCaps.canExecuteWorkOrders, false);
+  assert.equal(mgrCaps.isTechnicianOversightReadOnly, true);
+  assert.equal(mgrCaps.canViewSchemaIntegrations, false);
+  assert.equal(mgrCaps.canProbeRag, false);
+
+  const plannerCaps = resolveRoleCapabilities('PRODUCTION_PLANNER', 'factoryops_bridge', 'SINGLE_FACTORY');
+  assert.equal(plannerCaps.canViewApprovals, false);
+  assert.equal(plannerCaps.canApproveDrafts, false);
+  assert.equal(plannerCaps.canAssignTechnicians, false);
+  assert.equal(plannerCaps.canVerifyWorkOrders, false);
+  assert.equal(plannerCaps.canReturnForRework, false);
+  assert.equal(plannerCaps.canExecuteWorkOrders, false);
+  assert.equal(plannerCaps.canViewTechnicianWorkspace, false);
+  assert.equal(plannerCaps.canViewSchemaIntegrations, false);
+
+  const techCaps = resolveRoleCapabilities('TECHNICIAN', 'factoryops_bridge', 'SINGLE_FACTORY');
+  assert.equal(techCaps.canExecuteWorkOrders, true);
+  assert.equal(techCaps.isTechnicianOversightReadOnly, false);
+  assert.equal(techCaps.canApproveDrafts, false);
+  assert.equal(techCaps.canViewApprovals, false);
+  assert.equal(techCaps.canViewResolutions, false);
+  assert.equal(techCaps.canViewRecommendations, false);
+  assert.equal(techCaps.canViewSchemaIntegrations, false);
+
+  assert.equal(isValidTechTransition('assigned', 'accepted'), true);
+  assert.equal(isValidTechTransition('assigned', 'completed_awaiting_verification'), false);
+  assert.equal(isValidTechTransition('completed_awaiting_verification', 'in_progress'), false);
+  assert.equal(isValidTechTransition('reopened', 'accepted'), true);
+  assert.equal(isValidTechTransition('verified', 'accepted'), false);
+});
+
+test('RBAC Test B & C: strict technician execution, non-auto-verify completion, manager rework & verification', async () => {
+  const stamp = Date.now();
+  const facId = `FAC-WF-${stamp}`;
+  const resAssignedId = `RES-WF-OWN-${stamp}`;
+  const resUnassignedId = `RES-WF-UN-${stamp}`;
+  const now = new Date().toISOString();
+
+  saveResolutionRecord({
+    id: resAssignedId,
+    approvalItemId: `APR-WF-${stamp}`,
+    investigationId: `INV-WF-${stamp}`,
+    actionType: 'work_order',
+    title: 'Bearing inspection workflow WO',
+    targetMachine: 'M-WF-1',
+    assignedTechnician: 'Tech One',
+    assignedTechnicianId: `TECH-1-${stamp}`,
+    factoryId: facId,
+    workOrderRef: `WO-WF-1-${stamp}`,
+    taskStatus: 'approved',
+    workflowStatus: 'assigned',
+    verificationStatus: 'verification_pending',
+    verificationDetails: 'Awaiting acceptance',
+    lastVerifiedAt: null,
+    followUpRecommendation: null,
+    timeline: [],
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  saveResolutionRecord({
+    id: resUnassignedId,
+    approvalItemId: `APR-WF-U-${stamp}`,
+    investigationId: `INV-WF-U-${stamp}`,
+    actionType: 'work_order',
+    title: 'Unassigned WO',
+    targetMachine: 'M-WF-2',
+    assignedTechnician: null,
+    assignedTechnicianId: null,
+    factoryId: facId,
+    workOrderRef: `WO-WF-U-${stamp}`,
+    taskStatus: 'approved',
+    workflowStatus: 'assigned',
+    verificationStatus: 'verification_pending',
+    verificationDetails: 'Awaiting assignment',
+    lastVerifiedAt: null,
+    followUpRecommendation: null,
+    timeline: [],
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  const tech1 = createBridgeSession(`TECH-1-${stamp}`, 'Tech One', {
+    ragRole: 'TECHNICIAN',
+    factoryId: facId,
+    factoryScope: 'SINGLE_FACTORY',
+  });
+  const tech2 = createBridgeSession(`TECH-2-${stamp}`, 'Tech Two', {
+    ragRole: 'TECHNICIAN',
+    factoryId: facId,
+    factoryScope: 'SINGLE_FACTORY',
+  });
+  const mgr = createBridgeSession(`MGR-${stamp}`, 'Plant Manager', {
+    ragRole: 'MANAGER_SUPERVISOR',
+    factoryId: facId,
+    factoryScope: 'SINGLE_FACTORY',
+  });
+  const admin = createBridgeSession(`ADM-${stamp}`, 'Plant Admin', {
+    ragRole: 'ADMIN',
+    factoryId: facId,
+    factoryScope: 'SINGLE_FACTORY',
+  });
+  const superAdmin = createBridgeSession(`SA-${stamp}`, 'Super Admin', {
+    ragRole: 'SUPER_ADMIN',
+    factoryId: null,
+    factoryScope: 'GLOBAL',
+  });
+
+  const { server, baseUrl } = await startTestServer();
+  const postUpdate = (id: string, token: string, body: Record<string, unknown>) =>
+    fetch(`${baseUrl}/api/guardian/technician/work-orders/${id}/update`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+
+  try {
+    // Non-technicians (MANAGER, ADMIN, SUPER_ADMIN) MUST be blocked from executing tech actions (403)
+    assert.equal((await postUpdate(resAssignedId, mgr.token, { workflowStatus: 'accepted' })).status, 403);
+    assert.equal((await postUpdate(resAssignedId, admin.token, { workflowStatus: 'accepted' })).status, 403);
+    assert.equal((await postUpdate(resAssignedId, superAdmin.token, { workflowStatus: 'accepted' })).status, 403);
+
+    // Other technician and unassigned work orders MUST return 403
+    assert.equal((await postUpdate(resAssignedId, tech2.token, { workflowStatus: 'accepted' })).status, 403);
+    assert.equal((await postUpdate(resUnassignedId, tech1.token, { workflowStatus: 'accepted' })).status, 403);
+
+    // Invalid jump straight from assigned -> completed_awaiting_verification rejected (400)
+    assert.equal(
+      (await postUpdate(resAssignedId, tech1.token, { workflowStatus: 'completed_awaiting_verification' })).status,
+      400
+    );
+
+    // Valid technician lifecycle: assigned -> accepted -> in_progress -> on_hold -> in_progress -> completed_awaiting_verification
+    assert.equal((await postUpdate(resAssignedId, tech1.token, { workflowStatus: 'accepted' })).status, 200);
+    assert.equal((await postUpdate(resAssignedId, tech1.token, { workflowStatus: 'in_progress' })).status, 200);
+    assert.equal((await postUpdate(resAssignedId, tech1.token, { workflowStatus: 'on_hold', findings: 'Waiting for bearing seal' })).status, 200);
+    assert.equal((await postUpdate(resAssignedId, tech1.token, { workflowStatus: 'in_progress' })).status, 200);
+
+    const completeResp = await postUpdate(resAssignedId, tech1.token, {
+      workflowStatus: 'completed_awaiting_verification',
+      findings: 'Replaced drive bearing',
+      completionNotes: 'Guard reinstalled and LOTO cleared',
+      simulateMissingTelemetry: true,
+    });
+    assert.equal(completeResp.status, 200);
+    const completedBody = (await completeResp.json()) as {
+      workflowStatus: string;
+      verificationStatus: string;
+      afterSnapshot?: { dataAvailable: boolean } | null;
+      timeline?: Array<{ stage: string }>;
+    };
+    // MUST pause at completed_awaiting_verification (NEVER auto-verify!)
+    assert.equal(completedBody.workflowStatus, 'completed_awaiting_verification');
+    assert.equal(completedBody.verificationStatus, 'verification_pending');
+    assert.ok(completedBody.afterSnapshot, 'Expected supporting telemetry snapshot captured');
+
+    // Technician cannot self-verify or re-update while awaiting verification
+    assert.equal(
+      (await fetch(`${baseUrl}/api/guardian/resolutions/${resAssignedId}/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tech1.token}` },
+        body: JSON.stringify({}),
+      })).status,
+      403
+    );
+
+    // Manager returns work order for rework -> reopened, notifies technician, preserves history
+    const reworkResp = await fetch(`${baseUrl}/api/guardian/resolutions/${resAssignedId}/rework`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mgr.token}` },
+      body: JSON.stringify({ reason: 'Vibration test log is missing from completion notes.' }),
+    });
+    assert.equal(reworkResp.status, 200);
+    const reworked = (await reworkResp.json()) as {
+      workflowStatus: string;
+      technicianFindings: string;
+      timeline: Array<{ stage: string }>;
+    };
+    assert.equal(reworked.workflowStatus, 'reopened');
+    assert.equal(reworked.technicianFindings, 'Replaced drive bearing');
+    assert.ok(reworked.timeline.some((e) => e.stage === 'Returned for Rework'));
+
+    const techNotifs = getNotifications({ recipientRole: 'technician', factoryId: facId });
+    assert.ok(
+      techNotifs.some((n) => n.relatedResolutionId === resAssignedId && n.title.includes('Rework')),
+      'Expected rework notification sent to technician'
+    );
+
+    // Manager cannot call /rag/probe (ADMIN / SUPER_ADMIN only)
+    const mgrProbe = await fetch(`${baseUrl}/api/guardian/rag/probe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mgr.token}` },
+      body: JSON.stringify({}),
+    });
+    assert.equal(mgrProbe.status, 403);
+  } finally {
+    for (const s of [tech1, tech2, mgr, admin, superAdmin]) {
+      revokeSession({ headers: { authorization: `Bearer ${s.token}` } } as unknown as express.Request);
+    }
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('RBAC Test D & E: PRODUCTION_PLANNER separation and TECHNICIAN strict data isolation', async () => {
+  const stamp = Date.now();
+  const facId = `FAC-ISO-${stamp}`;
+  const aprId = `APR-ISO-${stamp}`;
+  const resOwnId = `RES-ISO-OWN-${stamp}`;
+  const resOtherId = `RES-ISO-OTH-${stamp}`;
+  const now = new Date().toISOString();
+
+  saveApprovalItem({
+    id: aprId,
+    recommendationId: 'REC-ISO',
+    investigationId: 'INV-ISO',
+    actionType: 'work_order',
+    title: 'Planner restricted approval',
+    targetMachine: 'M-ISO-1',
+    priority: 'P2',
+    riskLevel: 'medium',
+    suggestedAssignee: null,
+    summary: 'Inspect pump',
+    reason: 'Routine check',
+    steps: ['Check seal'],
+    targetTable: 'work_orders',
+    proposedFields: { factory_id: facId },
+    status: 'pending',
+    reviewedBy: null,
+    reviewNotes: null,
+    reviewedAt: null,
+    factoryId: facId,
+    executionResult: null,
+    createdAt: now,
+  });
+  saveResolutionRecord({
+    id: resOwnId,
+    approvalItemId: aprId,
+    investigationId: 'INV-ISO',
+    actionType: 'work_order',
+    title: 'Tech A WO',
+    targetMachine: 'M-ISO-1',
+    assignedTechnician: 'Tech Alpha',
+    assignedTechnicianId: `TECH-A-${stamp}`,
+    factoryId: facId,
+    workOrderRef: `WO-ISO-A-${stamp}`,
+    taskStatus: 'approved',
+    workflowStatus: 'assigned',
+    verificationStatus: 'verification_pending',
+    verificationDetails: 'Pending',
+    lastVerifiedAt: null,
+    followUpRecommendation: null,
+    createdAt: now,
+    updatedAt: now,
+  });
+  saveResolutionRecord({
+    id: resOtherId,
+    approvalItemId: aprId,
+    investigationId: 'INV-ISO',
+    actionType: 'work_order',
+    title: 'Tech B WO',
+    targetMachine: 'M-ISO-2',
+    assignedTechnician: 'Tech Beta',
+    assignedTechnicianId: `TECH-B-${stamp}`,
+    factoryId: facId,
+    workOrderRef: `WO-ISO-B-${stamp}`,
+    taskStatus: 'approved',
+    workflowStatus: 'assigned',
+    verificationStatus: 'verification_pending',
+    verificationDetails: 'Pending',
+    lastVerifiedAt: null,
+    followUpRecommendation: null,
+    createdAt: now,
+    updatedAt: now,
+  });
+  appendActivity({
+    category: 'approval_decision',
+    actor: 'Other Operator',
+    title: 'Unrelated manager activity',
+    details: 'Should be hidden from Technician A',
+    relatedId: resOtherId,
+    factoryId: facId,
+    ownerUserId: `MGR-ISO-${stamp}`,
+    severity: 'info',
+  });
+  appendActivity({
+    category: 'technician_update',
+    actor: 'Tech Alpha',
+    title: 'Own technician activity',
+    details: 'Visible to Technician A',
+    relatedId: resOwnId,
+    factoryId: facId,
+    ownerUserId: `TECH-A-${stamp}`,
+    severity: 'info',
+  });
+
+  const planner = createBridgeSession(`PLN-${stamp}`, 'Planner User', {
+    ragRole: 'PRODUCTION_PLANNER',
+    factoryId: facId,
+    factoryScope: 'SINGLE_FACTORY',
+  });
+  assert.equal(planner.role, 'planner', 'PRODUCTION_PLANNER must NOT collapse into manager role');
+
+  const techA = createBridgeSession(`TECH-A-${stamp}`, 'Tech Alpha', {
+    ragRole: 'TECHNICIAN',
+    factoryId: facId,
+    factoryScope: 'SINGLE_FACTORY',
+  });
+
+  const { server, baseUrl } = await startTestServer();
+  const plannerHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${planner.token}` };
+  const techAHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${techA.token}` };
+
+  try {
+    // PRODUCTION_PLANNER blocked from approvals, technician workspace, manager mutations & tech mutations
+    assert.equal((await fetch(`${baseUrl}/api/guardian/approvals`, { headers: plannerHeaders })).status, 403);
+    assert.equal((await fetch(`${baseUrl}/api/guardian/approvals/${aprId}/decision`, {
+      method: 'POST', headers: plannerHeaders, body: JSON.stringify({ decision: 'approve' }),
+    })).status, 403);
+    assert.equal((await fetch(`${baseUrl}/api/guardian/approvals/${aprId}`, {
+      method: 'PATCH', headers: plannerHeaders, body: JSON.stringify({ title: 'Planner edit' }),
+    })).status, 403);
+    assert.equal((await fetch(`${baseUrl}/api/guardian/work-order-drafts`, {
+      method: 'POST', headers: plannerHeaders, body: JSON.stringify({
+        actionType: 'work_order', title: 'Test', priority: 'P2', riskLevel: 'medium',
+        summary: 'Summary text', reason: 'Reason text', steps: ['Step 1'],
+      }),
+    })).status, 403);
+    assert.equal((await fetch(`${baseUrl}/api/guardian/resolutions/${resOwnId}/verify`, {
+      method: 'POST', headers: plannerHeaders, body: JSON.stringify({}),
+    })).status, 403);
+    assert.equal((await fetch(`${baseUrl}/api/guardian/resolutions/${resOwnId}/rework`, {
+      method: 'POST', headers: plannerHeaders, body: JSON.stringify({ reason: 'Not allowed' }),
+    })).status, 403);
+    assert.equal((await fetch(`${baseUrl}/api/guardian/resolutions/${resOwnId}/assign`, {
+      method: 'POST', headers: plannerHeaders, body: JSON.stringify({ technicianName: 'Anyone' }),
+    })).status, 403);
+    assert.equal((await fetch(`${baseUrl}/api/guardian/technician/work-orders`, { headers: plannerHeaders })).status, 403);
+    assert.equal((await fetch(`${baseUrl}/api/guardian/technician/work-orders/${resOwnId}/update`, {
+      method: 'POST', headers: plannerHeaders, body: JSON.stringify({ workflowStatus: 'accepted' }),
+    })).status, 403);
+    assert.equal((await fetch(`${baseUrl}/api/guardian/monitoring/run-now`, {
+      method: 'POST', headers: plannerHeaders,
+    })).status, 403);
+    // Planner CAN read recommendations & resolutions
+    assert.equal((await fetch(`${baseUrl}/api/guardian/recommendations`, { headers: plannerHeaders })).status, 200);
+    assert.equal((await fetch(`${baseUrl}/api/guardian/resolutions`, { headers: plannerHeaders })).status, 200);
+
+    // TECHNICIAN strict data isolation across endpoints
+    assert.equal((await fetch(`${baseUrl}/api/guardian/approvals`, { headers: techAHeaders })).status, 403);
+    const woRes = (await (await fetch(`${baseUrl}/api/guardian/technician/work-orders`, { headers: techAHeaders })).json()) as {
+      workOrders: Array<{ id: string }>;
+    };
+    assert.deepEqual(woRes.workOrders.map((w) => w.id), [resOwnId]);
+
+    const resList = (await (await fetch(`${baseUrl}/api/guardian/resolutions`, { headers: techAHeaders })).json()) as {
+      resolutions: Array<{ id: string }>;
+    };
+    assert.deepEqual(resList.resolutions.map((r) => r.id), [resOwnId]);
+
+    assert.equal((await fetch(`${baseUrl}/api/guardian/resolutions/${resOtherId}/report`, { headers: techAHeaders })).status, 403);
+    assert.equal((await fetch(`${baseUrl}/api/guardian/resolutions/${resOwnId}/report`, { headers: techAHeaders })).status, 200);
+
+    const actList = (await (await fetch(`${baseUrl}/api/guardian/activity`, { headers: techAHeaders })).json()) as {
+      activities: Array<{ relatedId: string | null }>;
+    };
+    assert.equal(actList.activities.some((a) => a.relatedId === resOtherId), false);
+    assert.equal(actList.activities.some((a) => a.relatedId === resOwnId), true);
+  } finally {
+    revokeSession({ headers: { authorization: `Bearer ${planner.token}` } } as unknown as express.Request);
+    revokeSession({ headers: { authorization: `Bearer ${techA.token}` } } as unknown as express.Request);
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });

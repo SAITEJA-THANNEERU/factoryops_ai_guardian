@@ -1,3 +1,5 @@
+import type { RoleCapabilities } from '../utils/rbac';
+
 export type AgentName = 'maintenance' | 'incident' | 'production' | 'knowledge';
 
 export type RiskLevel = 'low' | 'medium' | 'high' | 'critical';
@@ -527,13 +529,14 @@ export interface FactoryOverviewData {
 
 export interface ManagerAuthStatus {
   authenticated: boolean;
-  role: 'manager' | 'technician' | null;
+  role: 'manager' | 'planner' | 'technician' | null;
   operatorName: string | null;
   userId?: string | null;
   ragRole?: 'SUPER_ADMIN' | 'ADMIN' | 'MANAGER_SUPERVISOR' | 'PRODUCTION_PLANNER' | 'TECHNICIAN' | null;
   factoryId?: string | null;
   factoryScope?: 'GLOBAL' | 'SINGLE_FACTORY' | null;
   authSource?: 'factoryops_bridge' | 'passcode' | 'claimed_passcode' | null;
+  permissions?: RoleCapabilities;
   bridgeConfigured?: boolean;
   requireAuth?: boolean;
   isProduction?: boolean;

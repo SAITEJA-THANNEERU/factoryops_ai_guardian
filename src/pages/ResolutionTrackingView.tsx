@@ -9,6 +9,7 @@ import {
   Play,
   Radar,
   RefreshCw,
+  RotateCcw,
   UserCheck,
 } from 'lucide-react';
 import type {
@@ -20,6 +21,7 @@ import type {
   TechnicianProfile,
 } from '../types/guardian';
 import { guardianApi } from '../services/guardianApi';
+import { resolveRoleCapabilities } from '../utils/rbac';
 
 interface ResolutionTrackingViewProps {
   resolutions: ResolutionRecord[];
@@ -60,8 +62,18 @@ export function ResolutionTrackingView({
   const [monJobs, setMonJobs] = useState<ScheduledJobRecord[]>([]);
   const [monBusy, setMonBusy] = useState(false);
   const [monNote, setMonNote] = useState<string | null>(null);
+  const [reworkOpenId, setReworkOpenId] = useState<string | null>(null);
+  const [reworkReasonMap, setReworkReasonMap] = useState<Record<string, string>>({});
 
-  const isManagerAuthed = authStatus.authenticated && authStatus.role === 'manager';
+  const permissions = authStatus.authenticated
+    ? authStatus.permissions ??
+      resolveRoleCapabilities(authStatus.ragRole, authStatus.authSource, authStatus.factoryScope)
+    : resolveRoleCapabilities(null, null, null);
+  const isManagerAuthed = authStatus.authenticated && permissions.canVerifyWorkOrders;
+  const canAssign = authStatus.authenticated && permissions.canAssignTechnicians;
+  const canRework = authStatus.authenticated && permissions.canReturnForRework;
+  const canManageMonitoring = authStatus.authenticated && permissions.canManageMonitoring;
+  const canViewApprovals = authStatus.authenticated && permissions.canViewApprovals;
 
   async function loadMonitoring() {
     try {
@@ -105,6 +117,26 @@ export function ResolutionTrackingView({
       onRefresh();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Technician assignment failed');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleRework(id: string) {
+    const reason = (reworkReasonMap[id] ?? '').trim();
+    if (reason.length < 3) {
+      setError('Please enter a rework reason (at least 3 characters).');
+      return;
+    }
+    setError(null);
+    setBusyId(id);
+    try {
+      await guardianApi.reworkResolution(id, reason, authToken);
+      setReworkOpenId(null);
+      setReworkReasonMap((prev) => ({ ...prev, [id]: '' }));
+      onRefresh();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to return work order for rework');
     } finally {
       setBusyId(null);
     }
@@ -205,7 +237,7 @@ export function ResolutionTrackingView({
             Periodic Monitoring ({activeAlertsCount})
             {showMonitoring ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
           </button>
-          {!isManagerAuthed && (
+          {!isManagerAuthed && (!authStatus.authenticated || canViewApprovals) && (
             <button
               onClick={() => onNavigate('approvals')}
               className="inline-flex items-center gap-1.5 rounded-lg border border-[#BAE6FD] bg-[#EAF5FA] px-3.5 py-2 text-[12px] font-semibold text-[#087EAF] hover:bg-[#d8eef7] transition-colors whitespace-nowrap"
@@ -240,7 +272,7 @@ export function ResolutionTrackingView({
             <div className="flex flex-wrap items-center gap-2">
               {monConfig && (
                 <button
-                  disabled={!isManagerAuthed || monBusy}
+                  disabled={!canManageMonitoring || monBusy}
                   onClick={() => handleToggleMonitoring(!monConfig.enabled)}
                   className={`rounded-lg border px-3 py-1.5 text-[12px] font-medium disabled:opacity-40 ${
                     monConfig.enabled
@@ -252,7 +284,7 @@ export function ResolutionTrackingView({
                 </button>
               )}
               <button
-                disabled={!isManagerAuthed || monBusy}
+                disabled={!canManageMonitoring || monBusy}
                 onClick={handleRunMonitoringNow}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[#087EAF] px-3.5 py-1.5 text-[12px] font-medium text-white hover:bg-[#086B96] disabled:opacity-40"
               >
@@ -271,7 +303,7 @@ export function ResolutionTrackingView({
                     type="number"
                     min={1}
                     max={1440}
-                    disabled={!isManagerAuthed || monBusy}
+                    disabled={!canManageMonitoring || monBusy}
                     value={monIntervalDraft}
                     onChange={(e) => setMonIntervalDraft(e.target.value)}
                     className="w-16 rounded border border-[#E5EAE8] bg-white px-2 py-1 font-mono text-[12px] text-[#17212B] disabled:opacity-50"
@@ -283,7 +315,7 @@ export function ResolutionTrackingView({
                     type="number"
                     min={1}
                     max={1440}
-                    disabled={!isManagerAuthed || monBusy}
+                    disabled={!canManageMonitoring || monBusy}
                     value={schedIntervalDraft}
                     onChange={(e) => setSchedIntervalDraft(e.target.value)}
                     className="w-16 rounded border border-[#E5EAE8] bg-white px-2 py-1 font-mono text-[12px] text-[#17212B] disabled:opacity-50"
@@ -291,7 +323,7 @@ export function ResolutionTrackingView({
                 </label>
                 <button
                   type="button"
-                  disabled={!isManagerAuthed || monBusy}
+                  disabled={!canManageMonitoring || monBusy}
                   onClick={handleSaveIntervals}
                   className="rounded border border-[#E5EAE8] bg-white px-2.5 py-1 text-[11px] font-medium text-[#17212B] hover:bg-[#F4F7F6] disabled:opacity-40"
                 >
@@ -349,7 +381,7 @@ export function ResolutionTrackingView({
                         </span>
                       </div>
                       <p className="mt-0.5 text-[#475569]">{a.details}</p>
-                      {a.status === 'active' && isManagerAuthed && (
+                      {a.status === 'active' && canManageMonitoring && (
                         <button
                           onClick={() => handleResolveAlert(a.id)}
                           className="mt-1.5 text-[11px] font-semibold text-[#087EAF] hover:underline"
@@ -585,55 +617,112 @@ export function ResolutionTrackingView({
                   </div>
                 )}
 
-                {/* Controls: Reassign + Follow-up + Verify */}
-                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E5EAE8] pt-4">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <select
-                      disabled={!isManagerAuthed || busy}
-                      value={assignTechMap[res.id] ?? ''}
-                      onChange={(e) => setAssignTechMap((prev) => ({ ...prev, [res.id]: e.target.value }))}
-                      className="rounded-lg border border-[#E5EAE8] bg-[#F4F7F6] px-2.5 py-1.5 text-[12px] text-[#17212B] disabled:opacity-50"
-                    >
-                      <option value="">Assign / Reassign Technician...</option>
-                      {technicians.map((t) => (
-                        <option key={t.id} value={t.id}>
-                          {t.name} ({t.role})
-                        </option>
-                      ))}
-                    </select>
-                    <button
-                      disabled={!isManagerAuthed || !assignTechMap[res.id] || busy}
-                      onClick={() => handleAssign(res.id)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-[#E5EAE8] bg-white px-3 py-1.5 text-[12px] font-medium text-[#17212B] hover:bg-[#F4F7F6] disabled:opacity-40"
-                    >
-                      <UserCheck className="h-3.5 w-3.5 text-[#087EAF]" />
-                      Assign &amp; Notify
-                    </button>
+                {/* Controls: Reassign + Follow-up + Return for Rework + Verify */}
+                <div className="space-y-3 border-t border-[#E5EAE8] pt-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    {canAssign ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <select
+                          disabled={busy}
+                          value={assignTechMap[res.id] ?? ''}
+                          onChange={(e) => setAssignTechMap((prev) => ({ ...prev, [res.id]: e.target.value }))}
+                          className="rounded-lg border border-[#E5EAE8] bg-[#F4F7F6] px-2.5 py-1.5 text-[12px] text-[#17212B] disabled:opacity-50"
+                        >
+                          <option value="">Assign / Reassign Technician...</option>
+                          {technicians.map((t) => (
+                            <option key={t.id} value={t.id}>
+                              {t.name} ({t.role})
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          disabled={!assignTechMap[res.id] || busy}
+                          onClick={() => handleAssign(res.id)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[#E5EAE8] bg-white px-3 py-1.5 text-[12px] font-medium text-[#17212B] hover:bg-[#F4F7F6] disabled:opacity-40"
+                        >
+                          <UserCheck className="h-3.5 w-3.5 text-[#087EAF]" />
+                          Assign &amp; Notify
+                        </button>
+                      </div>
+                    ) : (
+                      <span className="text-[12px] text-[#64748B]">
+                        Read-only tracking view for your role.
+                      </span>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {onFollowUp && (
+                        <button
+                          onClick={() =>
+                            onFollowUp(
+                              res.targetMachine,
+                              `Run a follow-up check on ${res.targetMachine ?? 'this issue'} after resolution ${res.id} (${res.verificationStatus}).`
+                            )
+                          }
+                          className="rounded-lg border border-[#E5EAE8] bg-white px-3 py-2 text-[12px] font-medium text-[#17212B] hover:bg-[#F4F7F6]"
+                        >
+                          Follow-Up in Chat
+                        </button>
+                      )}
+                      {canRework && res.workflowStatus !== 'verified' && (
+                        <button
+                          disabled={busy}
+                          onClick={() => setReworkOpenId(reworkOpenId === res.id ? null : res.id)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#FECDD3] bg-[#FFF1F2] px-3 py-2 text-[12px] font-medium text-[#BE123C] hover:bg-[#FFE4E6] disabled:opacity-40"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          Return for Rework
+                        </button>
+                      )}
+                      {isManagerAuthed && (
+                        <button
+                          disabled={busy}
+                          onClick={() => handleVerify(res.id)}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#087EAF] px-3.5 py-2 text-[12px] font-medium text-white hover:bg-[#086B96] disabled:opacity-40"
+                        >
+                          {busy ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Activity className="h-3.5 w-3.5" />}
+                          {res.workflowStatus === 'completed_awaiting_verification'
+                            ? 'Verify Completion'
+                            : 'Verify Live Machine Recovery'}
+                        </button>
+                      )}
+                    </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    {onFollowUp && (
-                      <button
-                        onClick={() =>
-                          onFollowUp(
-                            res.targetMachine,
-                            `Run a follow-up check on ${res.targetMachine ?? 'this issue'} after resolution ${res.id} (${res.verificationStatus}).`
-                          )
+                  {reworkOpenId === res.id && canRework && (
+                    <div className="rounded-lg border border-[#FECDD3] bg-[#FFF1F2]/60 p-4 space-y-2.5">
+                      <label className="block text-[12px] font-semibold text-[#BE123C]">
+                        Reason for Returning Work Order for Rework
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={reworkReasonMap[res.id] ?? ''}
+                        onChange={(e) =>
+                          setReworkReasonMap((prev) => ({ ...prev, [res.id]: e.target.value }))
                         }
-                        className="rounded-lg border border-[#E5EAE8] bg-white px-3 py-2 text-[12px] font-medium text-[#17212B] hover:bg-[#F4F7F6]"
-                      >
-                        Follow-Up in Chat
-                      </button>
-                    )}
-                    <button
-                      disabled={!isManagerAuthed || busy}
-                      onClick={() => handleVerify(res.id)}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#087EAF] px-3.5 py-2 text-[12px] font-medium text-white hover:bg-[#086B96] disabled:opacity-40"
-                    >
-                      {busy ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Activity className="h-3.5 w-3.5" />}
-                      Verify Live Machine Recovery
-                    </button>
-                  </div>
+                        placeholder="Describe what failed inspection, missing safety checks, or remaining fault..."
+                        className="w-full rounded-lg border border-[#FECDD3] bg-white px-3 py-2 text-[12px] text-[#17212B] focus:border-[#BE123C] focus:outline-none"
+                      />
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setReworkOpenId(null)}
+                          className="rounded-lg border border-[#E5EAE8] bg-white px-3 py-1.5 text-[12px] font-medium text-[#64748B]"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy || (reworkReasonMap[res.id] ?? '').trim().length < 3}
+                          onClick={() => handleRework(res.id)}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#BE123C] px-3.5 py-1.5 text-[12px] font-medium text-white hover:bg-[#9F1239] disabled:opacity-40"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          Confirm Return for Rework
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </article>
             );

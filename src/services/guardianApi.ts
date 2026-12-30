@@ -249,6 +249,18 @@ export const guardianApi = {
     });
   },
 
+  reworkResolution(
+    resolutionId: string,
+    reason: string,
+    token: string | null
+  ): Promise<ResolutionRecord> {
+    return apiRequest(`/api/guardian/resolutions/${encodeURIComponent(resolutionId)}/rework`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+      token,
+    });
+  },
+
   getResolutionReport(
     resolutionId: string,
     token?: string | null

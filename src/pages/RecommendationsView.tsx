@@ -1,16 +1,24 @@
 import { useMemo, useState } from 'react';
 import { ArrowRight, MessageSquare } from 'lucide-react';
-import type { RecommendationRecord } from '../types/guardian';
+import type { ManagerAuthStatus, RecommendationRecord } from '../types/guardian';
+import { isNavTabAllowed } from '../utils/rbac';
 
 interface RecommendationsViewProps {
   recommendations: RecommendationRecord[];
+  authStatus?: ManagerAuthStatus;
   onNavigate: (tab: string) => void;
 }
 
 export function RecommendationsView({
   recommendations,
+  authStatus,
   onNavigate,
 }: RecommendationsViewProps) {
+  const canOpenApprovals = isNavTabAllowed(
+    'approvals',
+    authStatus?.authenticated ? authStatus.ragRole : null,
+    authStatus?.authenticated ? authStatus.role : null
+  );
   const [riskFilter, setRiskFilter] = useState<string>('all');
 
   const filtered = useMemo(() => {
@@ -35,13 +43,15 @@ export function RecommendationsView({
             Evidence-based operational recommendations prioritized by the Guardian Decision Engine
           </p>
         </div>
-        <button
-          onClick={() => onNavigate('approvals')}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5EAE8] bg-white px-3.5 py-2 text-[13px] font-medium text-[#087EAF] hover:bg-[#EAF5FA] transition-colors whitespace-nowrap shrink-0"
-        >
-          Open Approval Center
-          <ArrowRight className="h-4 w-4" />
-        </button>
+        {canOpenApprovals && (
+          <button
+            onClick={() => onNavigate('approvals')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5EAE8] bg-white px-3.5 py-2 text-[13px] font-medium text-[#087EAF] hover:bg-[#EAF5FA] transition-colors whitespace-nowrap shrink-0"
+          >
+            Open Approval Center
+            <ArrowRight className="h-4 w-4" />
+          </button>
+        )}
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -209,7 +219,7 @@ export function RecommendationsView({
                       </strong>
                     </span>
                   </div>
-                  {rec.approvalStatus === 'pending_review' && (
+                  {rec.approvalStatus === 'pending_review' && canOpenApprovals && (
                     <button
                       onClick={() => onNavigate('approvals')}
                       className="inline-flex items-center gap-1 font-semibold text-[#087EAF] hover:text-[#086B96]"

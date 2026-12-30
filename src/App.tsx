@@ -34,6 +34,14 @@ import type {
 } from './types/guardian';
 import { ApiError, guardianApi } from './services/guardianApi';
 import { createSsoBridgeController, resolveTrustedParentOrigins } from './utils/ssoBridge';
+import {
+  ALL_NAV_TABS,
+  getAllowedNavTabs,
+  getRoleDisplayLabel,
+  isNavTabAllowed,
+  resolveRoleCapabilities,
+  type NavTabKey,
+} from './utils/rbac';
 import { AuthGateView } from './components/AuthGateView';
 import { GuardianDashboard } from './pages/GuardianDashboard';
 import { GuardianChat } from './pages/GuardianChat';
@@ -45,16 +53,7 @@ import { ResolutionTrackingView } from './pages/ResolutionTrackingView';
 import { ActivityHistoryView } from './pages/ActivityHistoryView';
 import { SchemaIntegrationsView } from './pages/SchemaIntegrationsView';
 
-type TabKey =
-  | 'overview'
-  | 'chat'
-  | 'investigations'
-  | 'recommendations'
-  | 'approvals'
-  | 'technician'
-  | 'resolutions'
-  | 'activity'
-  | 'schema';
+type TabKey = NavTabKey;
 
 const NAV_ITEMS: Array<{ key: TabKey; label: string; icon: typeof LayoutGrid }> = [
   { key: 'overview', label: 'Overview', icon: LayoutGrid },
@@ -68,17 +67,7 @@ const NAV_ITEMS: Array<{ key: TabKey; label: string; icon: typeof LayoutGrid }> 
   { key: 'schema', label: 'Schema & Integrations', icon: Database },
 ];
 
-const VALID_TABS: readonly TabKey[] = [
-  'overview',
-  'chat',
-  'investigations',
-  'recommendations',
-  'approvals',
-  'technician',
-  'resolutions',
-  'activity',
-  'schema',
-];
+const VALID_TABS: readonly TabKey[] = ALL_NAV_TABS;
 
 function readInitialTab(): TabKey {
   if (typeof window === 'undefined') return 'overview';
@@ -110,6 +99,7 @@ export default function App() {
   const [recommendations, setRecommendations] = useState<RecommendationRecord[]>([]);
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
   const [resolutions, setResolutions] = useState<ResolutionRecord[]>([]);
+  const [techWorkOrders, setTechWorkOrders] = useState<ResolutionRecord[]>([]);
   const [activities, setActivities] = useState<ActivityLogEntry[]>([]);
   const [technicians, setTechnicians] = useState<TechnicianProfile[]>([]);
   const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
@@ -147,6 +137,7 @@ export default function App() {
           setRecommendations([]);
           setApprovals([]);
           setResolutions([]);
+          setTechWorkOrders([]);
           setActivities([]);
           setNotifications([]);
           if (authToken) {
@@ -155,15 +146,37 @@ export default function App() {
           return;
         }
 
-        const [ov, convList, inv, rec, apr, res, act, techRes, notifRes] = await Promise.all([
+        const effectiveCaps =
+          auth.authenticated
+            ? auth.permissions ?? resolveRoleCapabilities(auth.ragRole, auth.authSource, auth.factoryScope)
+            : null;
+
+        const canFetchRecommendations = !effectiveCaps || effectiveCaps.canViewRecommendations;
+        const canFetchApprovals = !effectiveCaps || effectiveCaps.canViewApprovals;
+        const canFetchResolutions = !effectiveCaps || effectiveCaps.canViewResolutions;
+        const canFetchTechWos = !effectiveCaps || effectiveCaps.canViewTechnicianWorkspace;
+        const canFetchTechProfiles = !effectiveCaps || effectiveCaps.canAssignTechnicians;
+
+        const [ov, convList, inv, rec, apr, res, techWoRes, act, techRes, notifRes] = await Promise.all([
           guardianApi.getOverview(forceSchemaRefresh, authToken),
           guardianApi.getConversations(authToken),
           guardianApi.getInvestigations(authToken),
-          guardianApi.getRecommendations(authToken),
-          guardianApi.getApprovals(authToken),
-          guardianApi.getResolutions(authToken),
+          canFetchRecommendations
+            ? guardianApi.getRecommendations(authToken).catch(() => ({ recommendations: [] }))
+            : Promise.resolve({ recommendations: [] }),
+          canFetchApprovals
+            ? guardianApi.getApprovals(authToken).catch(() => ({ approvals: [] }))
+            : Promise.resolve({ approvals: [] }),
+          canFetchResolutions
+            ? guardianApi.getResolutions(authToken).catch(() => ({ resolutions: [] }))
+            : Promise.resolve({ resolutions: [] }),
+          canFetchTechWos
+            ? guardianApi.getTechnicianWorkOrders(authToken).catch(() => ({ workOrders: [] }))
+            : Promise.resolve({ workOrders: [] }),
           guardianApi.getActivities(undefined, authToken),
-          guardianApi.getTechnicians(authToken).catch(() => ({ technicians: [] })),
+          canFetchTechProfiles
+            ? guardianApi.getTechnicians(authToken).catch(() => ({ technicians: [] }))
+            : Promise.resolve({ technicians: [] }),
           guardianApi.getNotifications(undefined, authToken).catch(() => ({ notifications: [], channels: [] })),
         ]);
         setOverview(ov);
@@ -172,6 +185,7 @@ export default function App() {
         setRecommendations(rec.recommendations);
         setApprovals(apr.approvals);
         setResolutions(res.resolutions);
+        setTechWorkOrders(techWoRes.workOrders);
         setActivities(act.activities);
         setTechnicians(techRes.technicians);
         setNotifications(notifRes.notifications);
@@ -233,6 +247,7 @@ export default function App() {
     setRecommendations([]);
     setApprovals([]);
     setResolutions([]);
+    setTechWorkOrders([]);
     setActivities([]);
     setNotifications([]);
     setAuthStatus((prev) => ({
@@ -245,6 +260,7 @@ export default function App() {
       factoryId: null,
       factoryScope: null,
       authSource: null,
+      permissions: undefined,
     }));
   }, []);
 
@@ -311,14 +327,38 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authToken]);
 
+  const effectiveRagRole = authStatus.authenticated ? authStatus.ragRole : null;
+  const effectiveFallbackRole = authStatus.authenticated ? authStatus.role : null;
+  const allowedTabKeys = getAllowedNavTabs(effectiveRagRole, effectiveFallbackRole);
+  const visibleNavItems = NAV_ITEMS.filter((item) => allowedTabKeys.includes(item.key));
+  const permissions = authStatus.authenticated
+    ? authStatus.permissions ??
+      resolveRoleCapabilities(authStatus.ragRole, authStatus.authSource, authStatus.factoryScope)
+    : resolveRoleCapabilities(null, null, null);
+
+  useEffect(() => {
+    if (!authStatus.authenticated) return;
+    if (!isNavTabAllowed(activeTab, effectiveRagRole, effectiveFallbackRole)) {
+      setActiveTab('overview');
+      try {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      } catch {
+        // ignore history errors inside restricted frames
+      }
+    }
+  }, [activeTab, authStatus.authenticated, effectiveRagRole, effectiveFallbackRole]);
+
   const pendingApprovalCount = approvals.filter(
     (a) => a.status === 'pending' || a.status === 'revision_requested'
   ).length;
   const unreadNotifCount = notifications.filter((n) => !n.isRead).length;
-  const activeWorkOrderCount = resolutions.filter((r) => r.workflowStatus !== 'verified').length;
+  const activeWorkOrderCount = techWorkOrders.filter((r) => r.workflowStatus !== 'verified').length;
 
   function handleNavigate(tab: string) {
-    const nextTab = (VALID_TABS as readonly string[]).includes(tab) ? (tab as TabKey) : 'overview';
+    const requested = (VALID_TABS as readonly string[]).includes(tab) ? (tab as TabKey) : 'overview';
+    const nextTab = isNavTabAllowed(requested, effectiveRagRole, effectiveFallbackRole)
+      ? requested
+      : 'overview';
     setActiveTab(nextTab);
     try {
       const targetHash = nextTab === 'overview' ? '' : `#/${nextTab}`;
@@ -427,26 +467,9 @@ export default function App() {
   const hasSupabaseSops = Boolean(overview?.supabase.domainMapping.sops);
   const bellCount = unreadNotifCount;
 
-  const formatRoleLabel = (ragRole?: string | null, role?: 'manager' | 'technician' | null): string => {
-    switch (ragRole) {
-      case 'SUPER_ADMIN':
-        return 'Super Admin';
-      case 'ADMIN':
-        return 'Admin';
-      case 'MANAGER_SUPERVISOR':
-        return 'Manager/Supervisor';
-      case 'PRODUCTION_PLANNER':
-        return 'Production Planner';
-      case 'TECHNICIAN':
-        return 'Technician';
-      default:
-        return role === 'technician' ? 'Technician' : 'Manager';
-    }
-  };
-
   const signedInSummary = authStatus.authenticated
-    ? `Signed in as ${authStatus.operatorName || 'Operator'} (${formatRoleLabel(authStatus.ragRole, authStatus.role)})`
-    : 'Guest Operator · Sign in for Approvals';
+    ? `Signed in as ${authStatus.operatorName || 'Operator'} (${getRoleDisplayLabel(authStatus.ragRole, authStatus.role)})`
+    : 'Guest Operator · Sign in via FactoryOps';
 
   return (
     <div className="min-h-screen bg-[#FAFCF9] text-[#17212B] flex flex-col">
@@ -486,7 +509,15 @@ export default function App() {
                     </span>
                   </button>
                   <button
-                    onClick={() => handleNavigate(authStatus.role === 'technician' ? 'technician' : 'approvals')}
+                    onClick={() =>
+                      handleNavigate(
+                        isNavTabAllowed('approvals', effectiveRagRole, effectiveFallbackRole)
+                          ? 'approvals'
+                          : isNavTabAllowed('technician', effectiveRagRole, effectiveFallbackRole)
+                            ? 'technician'
+                            : 'overview'
+                      )
+                    }
                     title={signedInSummary}
                     className="block max-w-[190px] sm:max-w-[260px] truncate text-left text-[11.5px] sm:text-[12px] font-medium text-[#475569] hover:text-[#087EAF] transition-colors mt-0.5"
                   >
@@ -610,7 +641,7 @@ export default function App() {
                                 {n.supabaseSynced ? ' · DB synced' : n.status === 'failed' ? ' · Failed' : ''}
                               </span>
                               <div className="flex items-center gap-2">
-                                {n.status === 'failed' && authStatus.role === 'manager' && (
+                                {n.status === 'failed' && permissions.canManageNotifications && (
                                   <button
                                     onClick={() => handleRetryNotif(n.id)}
                                     className="inline-flex items-center gap-1 font-semibold text-[#E11D48] hover:underline"
@@ -634,20 +665,29 @@ export default function App() {
                       )}
                     </div>
 
-                    <div className="flex items-center justify-between border-t border-[#E5EAE8] bg-[#FAFCF9] px-4 py-2.5 text-[12px]">
-                      <button
-                        onClick={() => handleNavigate('technician')}
-                        className="font-medium text-[#087EAF] hover:underline"
-                      >
-                        Technician Workspace
-                      </button>
-                      <button
-                        onClick={() => handleNavigate('approvals')}
-                        className="font-medium text-[#475569] hover:text-[#17212B]"
-                      >
-                        Approval Center ({pendingApprovalCount})
-                      </button>
-                    </div>
+                    {(isNavTabAllowed('technician', effectiveRagRole, effectiveFallbackRole) ||
+                      isNavTabAllowed('approvals', effectiveRagRole, effectiveFallbackRole)) && (
+                      <div className="flex items-center justify-between border-t border-[#E5EAE8] bg-[#FAFCF9] px-4 py-2.5 text-[12px]">
+                        {isNavTabAllowed('technician', effectiveRagRole, effectiveFallbackRole) ? (
+                          <button
+                            onClick={() => handleNavigate('technician')}
+                            className="font-medium text-[#087EAF] hover:underline"
+                          >
+                            Technician Workspace
+                          </button>
+                        ) : (
+                          <span />
+                        )}
+                        {isNavTabAllowed('approvals', effectiveRagRole, effectiveFallbackRole) && (
+                          <button
+                            onClick={() => handleNavigate('approvals')}
+                            className="font-medium text-[#475569] hover:text-[#17212B]"
+                          >
+                            Approval Center ({pendingApprovalCount})
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -687,13 +727,13 @@ export default function App() {
             </div>
           </div>
 
-          {/* Row 2 — Module Navigation */}
+          {/* Row 2 — Role-Based Module Navigation */}
           <nav
             aria-label="Primary navigation"
             className="hidden lg:block rounded-b-2xl border-t border-[#D8EBF4] bg-white"
           >
-            <div className="flex items-center gap-1 overflow-x-auto px-3 py-2">
-              {NAV_ITEMS.map((item) => {
+            <div className="flex items-center gap-0.5 xl:gap-1 overflow-x-auto px-2.5 xl:px-3 py-2">
+              {visibleNavItems.map((item) => {
                 const Icon = item.icon;
                 const active = activeTab === item.key;
                 const count =
@@ -706,19 +746,19 @@ export default function App() {
                   <button
                     key={item.key}
                     onClick={() => handleNavigate(item.key)}
-                    className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-[13px] transition-colors whitespace-nowrap shrink-0 ${
+                    className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-2 xl:px-2.5 2xl:px-3 text-[12px] xl:text-[12.5px] 2xl:text-[13px] transition-colors whitespace-nowrap shrink-0 ${
                       active
                         ? 'border-[#BAE6FD]/80 bg-[#E0F2FE] font-semibold text-[#0369A1] shadow-[0_1px_2px_rgba(8,126,175,0.08)]'
                         : 'border-transparent bg-transparent font-medium text-[#1E293B] hover:bg-[#F1F5F9] hover:text-[#0F172A]'
                     }`}
                   >
                     <Icon
-                      className={`h-4 w-4 shrink-0 ${active ? 'text-[#087EAF]' : 'text-[#475569]'}`}
+                      className={`h-3.5 w-3.5 xl:h-4 xl:w-4 shrink-0 ${active ? 'text-[#087EAF]' : 'text-[#475569]'}`}
                     />
                     <span>{item.label}</span>
                     {count > 0 && (
                       <span
-                        className={`ml-0.5 inline-flex h-5 min-w-[20px] items-center justify-center rounded-full px-1.5 text-[11px] font-semibold tabular-nums ${
+                        className={`ml-0.5 inline-flex h-[18px] min-w-[18px] xl:h-5 xl:min-w-[20px] items-center justify-center rounded-full px-1.5 text-[10.5px] xl:text-[11px] font-semibold tabular-nums ${
                           item.key === 'approvals'
                             ? 'border border-[#FDE68A] bg-[#FEF3C7] text-[#B45309]'
                             : 'border border-[#BAE6FD] bg-[#E0F2FE] text-[#0369A1]'
@@ -776,9 +816,15 @@ export default function App() {
             </form>
 
             <nav className="flex-1 px-3 py-3 space-y-1 overflow-y-auto">
-              {NAV_ITEMS.map((item) => {
+              {visibleNavItems.map((item) => {
                 const Icon = item.icon;
                 const active = activeTab === item.key;
+                const count =
+                  item.key === 'approvals'
+                    ? pendingApprovalCount
+                    : item.key === 'technician'
+                      ? activeWorkOrderCount
+                      : 0;
                 return (
                   <button
                     key={item.key}
@@ -795,9 +841,15 @@ export default function App() {
                       />
                       <span>{item.label}</span>
                     </span>
-                    {item.key === 'approvals' && pendingApprovalCount > 0 && (
-                      <span className="rounded-full bg-[#FFFBEB] border border-[#FDE68A] px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-[#B45309]">
-                        {pendingApprovalCount}
+                    {count > 0 && (
+                      <span
+                        className={`rounded-full border px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
+                          item.key === 'approvals'
+                            ? 'bg-[#FFFBEB] border-[#FDE68A] text-[#B45309]'
+                            : 'bg-[#E0F2FE] border-[#BAE6FD] text-[#0369A1]'
+                        }`}
+                      >
+                        {count}
                       </span>
                     )}
                   </button>
@@ -853,6 +905,7 @@ export default function App() {
           <GuardianDashboard
             overview={overview}
             loading={loading}
+            authStatus={authStatus}
             onRefresh={() => loadAll(true)}
             onNavigate={handleNavigate}
           />
@@ -893,64 +946,70 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'recommendations' && (
-          <RecommendationsView
-            recommendations={recommendations}
-            onNavigate={handleNavigate}
-          />
-        )}
+        {activeTab === 'recommendations' &&
+          isNavTabAllowed('recommendations', effectiveRagRole, effectiveFallbackRole) && (
+            <RecommendationsView
+              recommendations={recommendations}
+              authStatus={authStatus}
+              onNavigate={handleNavigate}
+            />
+          )}
 
-        {activeTab === 'approvals' && (
-          <ApprovalCenterView
-            approvals={approvals}
-            technicians={technicians}
-            authStatus={authStatus}
-            authToken={authToken}
-            onAuthChange={(token, status) => {
-              setAuthToken(token);
-              setAuthStatus(status);
-            }}
-            onRefresh={() => loadAll(false)}
-          />
-        )}
+        {activeTab === 'approvals' &&
+          isNavTabAllowed('approvals', effectiveRagRole, effectiveFallbackRole) && (
+            <ApprovalCenterView
+              approvals={approvals}
+              technicians={technicians}
+              authStatus={authStatus}
+              authToken={authToken}
+              onAuthChange={(token, status) => {
+                setAuthToken(token);
+                setAuthStatus(status);
+              }}
+              onRefresh={() => loadAll(false)}
+            />
+          )}
 
-        {activeTab === 'technician' && (
-          <TechnicianWorkspaceView
-            workOrders={resolutions}
-            technicians={technicians}
-            authStatus={authStatus}
-            authToken={authToken}
-            onAuthChange={(token, status) => {
-              setAuthToken(token);
-              setAuthStatus(status);
-            }}
-            onRefresh={() => loadAll(false)}
-          />
-        )}
+        {activeTab === 'technician' &&
+          isNavTabAllowed('technician', effectiveRagRole, effectiveFallbackRole) && (
+            <TechnicianWorkspaceView
+              workOrders={techWorkOrders}
+              technicians={technicians}
+              authStatus={authStatus}
+              authToken={authToken}
+              onAuthChange={(token, status) => {
+                setAuthToken(token);
+                setAuthStatus(status);
+              }}
+              onRefresh={() => loadAll(false)}
+            />
+          )}
 
-        {activeTab === 'resolutions' && (
-          <ResolutionTrackingView
-            resolutions={resolutions}
-            technicians={technicians}
-            authStatus={authStatus}
-            authToken={authToken}
-            onRefresh={() => loadAll(false)}
-            onNavigate={handleNavigate}
-            onFollowUp={handleFollowUp}
-          />
-        )}
+        {activeTab === 'resolutions' &&
+          isNavTabAllowed('resolutions', effectiveRagRole, effectiveFallbackRole) && (
+            <ResolutionTrackingView
+              resolutions={resolutions}
+              technicians={technicians}
+              authStatus={authStatus}
+              authToken={authToken}
+              onRefresh={() => loadAll(false)}
+              onNavigate={handleNavigate}
+              onFollowUp={handleFollowUp}
+            />
+          )}
 
         {activeTab === 'activity' && <ActivityHistoryView activities={activities} />}
 
-        {activeTab === 'schema' && (
-          <SchemaIntegrationsView
-            overview={overview}
-            refreshing={refreshing}
-            authStatus={authStatus}
-            authToken={authToken}
-            onRefreshSchema={() => loadAll(true)}
-          />
-        )}
+        {activeTab === 'schema' &&
+          isNavTabAllowed('schema', effectiveRagRole, effectiveFallbackRole) && (
+            <SchemaIntegrationsView
+              overview={overview}
+              refreshing={refreshing}
+              authStatus={authStatus}
+              authToken={authToken}
+              onRefreshSchema={() => loadAll(true)}
+            />
+          )}
           </>
         )}
       </main>
